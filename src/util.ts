@@ -1,4 +1,4 @@
-import type { KeyEntry, RepoStatus } from "./api";
+import type { GroupEntry, KeyEntry, RepoEntry, RepoStatus } from "./api";
 
 /** The two ways to get the news from the server. */
 export type SyncKind = "fetch" | "pull";
@@ -22,6 +22,40 @@ export function samePath(a: string, b: string) {
 
 export function seconds(ms: number) {
   return `${(ms / 1000).toFixed(1)} 秒`;
+}
+
+/** The repositories of one folder. */
+export interface RepoGroup {
+  folder: string;
+  name: string;
+  collapsed: boolean;
+  entries: RepoEntry[];
+}
+
+export function groupRepos(entries: RepoEntry[], settings: GroupEntry[]): RepoGroup[] {
+  const groups: RepoGroup[] = [];
+  for (const entry of entries) {
+    const folder = parentDir(entry.path);
+    const group = groups.find((group) => samePath(group.folder, folder));
+    if (group) group.entries.push(entry);
+    else groups.push({ folder, name: "", collapsed: false, entries: [entry] });
+  }
+  for (const group of groups) {
+    const own = settings.find(({ folder }) => samePath(folder, group.folder));
+    group.name = own?.name || defaultName(group);
+    group.collapsed = own?.collapsed ?? false;
+  }
+  return groups;
+}
+
+/** `shop` for `shop-web` and `shop-api`, or the name of the folder if they have nothing in common. */
+function defaultName({ folder, entries }: RepoGroup) {
+  const names = entries.map((entry) => baseName(entry.path).split(/[-_]/));
+  const [first, ...others] = names;
+  const different = first.findIndex((part, i) => others.some((name) => name[i] !== part));
+  const common = different < 0 ? first : first.slice(0, different);
+  const name = baseName(entries[0].path).slice(0, common.join("-").length);
+  return (others.length > 0 && name) || baseName(folder);
 }
 
 /** The name of a repository's own key, or null when it uses the SSH defaults. */

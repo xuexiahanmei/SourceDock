@@ -15,6 +15,9 @@ pub struct Config {
     pub git_path: String,
     pub repos: Vec<RepoEntry>,
     pub keys: Vec<KeyEntry>,
+    /// How groups are shown, if the user has changed that. A group has the repositories of one
+    /// folder.
+    pub groups: Vec<GroupEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,6 +25,15 @@ pub struct RepoEntry {
     pub path: String,
     /// Whether the repository takes part when all checked ones are fetched or pulled.
     pub checked: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupEntry {
+    pub folder: String,
+    /// Empty means a name made from those of the repositories.
+    pub name: String,
+    pub collapsed: bool,
 }
 
 /// An SSH key. Only its location is stored; the key itself is never read.
@@ -85,10 +97,25 @@ mod tests {
                 name: "工作".to_owned(),
                 path: r"C:\keys\work".to_owned(),
             }],
+            groups: vec![GroupEntry {
+                folder: r"D:\專案".to_owned(),
+                name: "專案".to_owned(),
+                collapsed: true,
+            }],
         };
         config.save(&dir).unwrap();
         config.save(&dir).unwrap();
         assert_eq!(Config::load(&dir), (config, None));
+    }
+
+    #[test]
+    fn reads_a_file_from_before_there_were_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let old =
+            r#"{ "gitPath": "", "repos": [{ "path": "D:/a", "checked": true }], "keys": [] }"#;
+        fs::write(dir.path().join(FILE_NAME), old).unwrap();
+        let (config, message) = Config::load(dir.path());
+        assert_eq!((config.repos.len(), message), (1, None));
     }
 
     #[test]

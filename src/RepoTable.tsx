@@ -1,102 +1,282 @@
 import { Fragment, useEffect, useState } from "react";
-import type { KeyEntry, RepoEntry } from "./api";
+import type { KeyEntry, RepoEntry, RepoStatus } from "./api";
 import type { RepoState, SyncState } from "./App";
-import { baseName, keyName, seconds, SYNC } from "./util";
+import { baseName, keyName, seconds, SYNC, type RepoGroup } from "./util";
 
 interface Props {
-  entries: RepoEntry[];
+  groups: RepoGroup[];
   repos: Record<string, RepoState>;
   keys: KeyEntry[];
   current: string | null;
   onSelect: (path: string) => void;
   onCheck: (paths: string[], checked: boolean) => void;
+  onCollapse: (group: RepoGroup, collapsed: boolean) => void;
+  /** An empty name brings the automatic one back. */
+  onRename: (group: RepoGroup, name: string) => void;
 }
 
-export function RepoTable({ entries, repos, keys, current, onSelect, onCheck }: Props) {
-  const checkedCount = entries.filter((entry) => entry.checked).length;
+export function RepoTable(props: Props) {
+  const { groups, repos, onCheck } = props;
   return (
     <div className="repos">
       <table>
         <thead>
           <tr>
             <th className="check">
-              <input
-                type="checkbox"
-                aria-label="全部勾選"
-                checked={checkedCount === entries.length}
-                ref={(box) => {
-                  if (box) box.indeterminate = checkedCount > 0 && checkedCount < entries.length;
-                }}
-                onChange={(e) =>
-                  onCheck(
-                    entries.map((entry) => entry.path),
-                    e.target.checked,
-                  )
-                }
+              <CheckAll
+                label="全部勾選"
+                entries={groups.flatMap((group) => group.entries)}
+                onCheck={onCheck}
               />
             </th>
             <th>Repo</th>
-            <th>分支</th>
-            <th>變更</th>
-            <th>鑰匙</th>
-            <th>結果</th>
+            <th className="branch">分支</th>
+            <th className="changes">變更</th>
+            <th className="key">鑰匙</th>
+            <th className="result">結果</th>
           </tr>
         </thead>
-        <tbody>
-          {entries.map(({ path, checked }) => {
-            const { status, error, sync } = repos[path] ?? {};
-            const problem =
-              error ?? (sync?.phase === "done" && !sync.result.ok ? sync.result.output : null);
-            const key = status && keyName(status, keys);
-            return (
-              <Fragment key={path}>
-                <tr className={path === current ? "current" : ""} onClick={() => onSelect(path)}>
-                  <td className="check" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      aria-label={`勾選 ${baseName(path)}`}
-                      checked={checked}
-                      onChange={(e) => onCheck([path], e.target.checked)}
-                    />
-                  </td>
-                  <td className="name">
-                    <button className="link" aria-current={path === current}>
-                      {baseName(path)}
-                    </button>
-                    <div className="path" title={path}>
-                      {path}
-                    </div>
-                  </td>
-                  <td>
-                    {status && (status.branch ?? <span className="muted">未在分支上</span>)}
-                    {!!status?.ahead && <span title="還沒推送的 commit"> ↑{status.ahead}</span>}
-                    {!!status?.behind && (
-                      <span title="還沒 pull 的 commit（以上次連線時為準）"> ↓{status.behind}</span>
-                    )}
-                  </td>
-                  <td>
-                    {!!status?.changed && `${status.changed} 個檔案`}
-                    {!!status?.conflicted && <div className="bad">{status.conflicted} 個衝突</div>}
-                  </td>
-                  <td>{key ?? <span className="muted">{status && "預設"}</span>}</td>
-                  <td className="result">
-                    <SyncResult sync={sync} />
-                  </td>
-                </tr>
-                {problem && (
-                  <tr className="problem">
-                    <td />
-                    <td colSpan={5}>
-                      <pre>{problem}</pre>
-                    </td>
-                  </tr>
-                )}
-              </Fragment>
-            );
-          })}
-        </tbody>
+        {groups.map((group) => (
+          <tbody key={group.folder}>
+            <GroupRow
+              group={group}
+              states={group.entries.map((entry) => repos[entry.path] ?? {})}
+              onCheck={onCheck}
+              onCollapse={(collapsed) => props.onCollapse(group, collapsed)}
+              onRename={(name) => props.onRename(group, name)}
+            />
+            {!group.collapsed &&
+              group.entries.map((entry) => (
+                <RepoRow
+                  key={entry.path}
+                  entry={entry}
+                  state={repos[entry.path] ?? {}}
+                  keys={props.keys}
+                  isCurrent={entry.path === props.current}
+                  onSelect={() => props.onSelect(entry.path)}
+                  onCheck={onCheck}
+                />
+              ))}
+          </tbody>
+        ))}
       </table>
     </div>
+  );
+}
+
+interface CheckAllProps {
+  label: string;
+  entries: RepoEntry[];
+  onCheck: Props["onCheck"];
+}
+
+function CheckAll({ label, entries, onCheck }: CheckAllProps) {
+  const checked = entries.filter((entry) => entry.checked).length;
+  return (
+    <input
+      type="checkbox"
+      aria-label={label}
+      checked={checked === entries.length}
+      ref={(box) => {
+        if (box) box.indeterminate = checked > 0 && checked < entries.length;
+      }}
+      onChange={(e) =>
+        onCheck(
+          entries.map((entry) => entry.path),
+          e.target.checked,
+        )
+      }
+    />
+  );
+}
+
+interface GroupRowProps {
+  group: RepoGroup;
+  states: RepoState[];
+  onCheck: Props["onCheck"];
+  onCollapse: (collapsed: boolean) => void;
+  onRename: (name: string) => void;
+}
+
+function GroupRow({ group, states, onCheck, onCollapse, onRename }: GroupRowProps) {
+  const { name, folder, collapsed, entries } = group;
+  /** What the user is typing as the new name. */
+  const [draft, setDraft] = useState<string | null>(null);
+
+  function rename(name: string) {
+    setDraft(null);
+    if (name.trim() !== group.name) onRename(name.trim());
+  }
+
+  const sum = (count: (status: RepoStatus) => number) =>
+    states.reduce((total, { status }) => total + (status ? count(status) : 0), 0);
+  const changed = sum((status) => status.changed);
+  const conflicted = sum((status) => status.conflicted);
+  const title = (
+    <td className="name" colSpan={collapsed ? 1 : 5}>
+      <div className="title">
+        {draft === null ? (
+          <>
+            <button className="link" aria-expanded={!collapsed}>
+              <span className="arrow" aria-hidden="true" />
+              {name}
+            </button>
+            <span className="muted">{entries.length}</span>
+            <button
+              className="link rename"
+              aria-label={`改名 ${name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setDraft(name);
+              }}
+            >
+              改名
+            </button>
+          </>
+        ) : (
+          <input
+            aria-label="群組名稱"
+            autoFocus
+            value={draft}
+            placeholder="留空表示自動命名"
+            onClick={(e) => e.stopPropagation()}
+            onFocus={(e) => e.target.select()}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={() => rename(draft)}
+            onKeyDown={(e) => {
+              // While Chinese is being typed, these keys belong to the input method.
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") rename(draft);
+              if (e.key === "Escape") setDraft(null);
+            }}
+          />
+        )}
+      </div>
+      <div className="path" title={folder}>
+        {folder}
+      </div>
+    </td>
+  );
+
+  return (
+    <tr className="group" onClick={() => onCollapse(!collapsed)}>
+      <td className="check" onClick={(e) => e.stopPropagation()}>
+        <CheckAll label={`勾選 ${name} 的全部 repo`} entries={entries} onCheck={onCheck} />
+      </td>
+      {title}
+      {/* The rows below say all this themselves. */}
+      {collapsed && (
+        <>
+          <td>
+            <Distance ahead={sum((s) => s.ahead)} behind={sum((s) => s.behind)} />
+          </td>
+          <td>
+            <Changes changed={changed} conflicted={conflicted} />
+          </td>
+          <td />
+          <td className="result">
+            <GroupResult states={states} />
+          </td>
+        </>
+      )}
+    </tr>
+  );
+}
+
+/** What the rows of a collapsed group would show as results. */
+function GroupResult({ states }: { states: RepoState[] }) {
+  const syncs = states.flatMap(({ sync }) => sync ?? []);
+  const results = syncs.flatMap((sync) => (sync.phase === "done" ? sync.result : []));
+  const failed = results.filter((result) => !result.ok).length;
+  const unreadable = states.filter(({ error }) => error).length;
+  return (
+    <>
+      {results.length < syncs.length ? (
+        <span className="running">
+          進行中 {results.length}/{syncs.length}
+        </span>
+      ) : (
+        results.length > failed && <span className="good">{results.length - failed} 個成功</span>
+      )}
+      {failed > 0 && <div className="bad">{failed} 個失敗</div>}
+      {unreadable > 0 && <div className="bad">{unreadable} 個無法讀取</div>}
+    </>
+  );
+}
+
+interface RepoRowProps {
+  entry: RepoEntry;
+  state: RepoState;
+  keys: KeyEntry[];
+  isCurrent: boolean;
+  onSelect: () => void;
+  onCheck: Props["onCheck"];
+}
+
+function RepoRow({ entry, state, keys, isCurrent, onSelect, onCheck }: RepoRowProps) {
+  const { path, checked } = entry;
+  const { status, error, sync } = state;
+  const problem = error ?? (sync?.phase === "done" && !sync.result.ok ? sync.result.output : null);
+  const key = status && keyName(status, keys);
+  return (
+    <Fragment>
+      <tr className={isCurrent ? "repo current" : "repo"} onClick={onSelect}>
+        <td className="check" onClick={(e) => e.stopPropagation()}>
+          <input
+            type="checkbox"
+            aria-label={`勾選 ${baseName(path)}`}
+            checked={checked}
+            onChange={(e) => onCheck([path], e.target.checked)}
+          />
+        </td>
+        <td className="name">
+          <button className="link" aria-current={isCurrent} title={path}>
+            {baseName(path)}
+          </button>
+        </td>
+        <td className="branch">
+          {status && (
+            <>
+              {status.branch ?? <span className="muted">未在分支上</span>}
+              <Distance ahead={status.ahead} behind={status.behind} />
+            </>
+          )}
+        </td>
+        <td className="changes">
+          {status && <Changes changed={status.changed} conflicted={status.conflicted} />}
+        </td>
+        <td>{key ?? <span className="muted">{status && "預設"}</span>}</td>
+        <td className="result">
+          <SyncResult sync={sync} />
+        </td>
+      </tr>
+      {problem && (
+        <tr className="problem">
+          <td />
+          <td colSpan={5}>
+            <pre>{problem}</pre>
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+}
+
+function Distance({ ahead, behind }: { ahead: number; behind: number }) {
+  return (
+    <>
+      {ahead > 0 && <span title="還沒推送的 commit"> ↑{ahead}</span>}
+      {behind > 0 && <span title="還沒 pull 的 commit（以上次連線時為準）"> ↓{behind}</span>}
+    </>
+  );
+}
+
+function Changes({ changed, conflicted }: { changed: number; conflicted: number }) {
+  return (
+    <>
+      {changed > 0 && `${changed} 個檔案`}
+      {conflicted > 0 && <div className="bad">{conflicted} 個衝突</div>}
+    </>
   );
 }
 

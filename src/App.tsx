@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   type Config,
+  type GroupEntry,
   type LoadedConfig,
   type OpResult,
   type RepoStatus,
@@ -13,7 +14,15 @@ import { KeysDialog } from "./dialogs/KeysDialog";
 import { SettingsDialog } from "./dialogs/SettingsDialog";
 import { RepoDetail } from "./RepoDetail";
 import { RepoTable } from "./RepoTable";
-import { runPool, samePath, seconds, SYNC, type SyncKind } from "./util";
+import {
+  groupRepos,
+  runPool,
+  samePath,
+  seconds,
+  SYNC,
+  type RepoGroup,
+  type SyncKind,
+} from "./util";
 
 /** How many repositories are worked on at the same time. */
 const MAX_PARALLEL = 8;
@@ -167,6 +176,14 @@ function Workspace(initial: LoadedConfig) {
     void changeConfig(({ repos }) => ({ repos: repos.filter((repo) => repo.path !== path) }));
   }
 
+  function changeGroup({ folder }: RepoGroup, changes: Partial<GroupEntry>) {
+    void changeConfig(({ groups }) => {
+      const isIt = (group: GroupEntry) => samePath(group.folder, folder);
+      const old = groups.find(isIt) ?? { folder, name: "", collapsed: false };
+      return { groups: [...groups.filter((group) => !isIt(group)), { ...old, ...changes }] };
+    });
+  }
+
   async function sync(kind: SyncKind, paths: string[]) {
     const startedAt = performance.now();
     const batch: Batch = { kind, paths };
@@ -269,7 +286,7 @@ function Workspace(initial: LoadedConfig) {
           </div>
         ) : (
           <RepoTable
-            entries={config.repos}
+            groups={groupRepos(config.repos, config.groups)}
             repos={repos}
             keys={config.keys}
             current={current}
@@ -279,6 +296,8 @@ function Workspace(initial: LoadedConfig) {
                 repos: repos.map((repo) => (paths.includes(repo.path) ? { ...repo, checked } : repo)),
               }))
             }
+            onCollapse={(group, collapsed) => changeGroup(group, { collapsed })}
+            onRename={(group, name) => changeGroup(group, { name })}
           />
         )}
         {current && (

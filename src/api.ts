@@ -12,11 +12,20 @@ export interface KeyEntry {
   path: string;
 }
 
+export interface GroupEntry {
+  folder: string;
+  /** Empty means a name made from those of the repositories. */
+  name: string;
+  collapsed: boolean;
+}
+
 export interface Config {
   /** Empty means `git` from PATH. */
   gitPath: string;
   repos: RepoEntry[];
   keys: KeyEntry[];
+  /** How groups are shown, if the user has changed that. */
+  groups: GroupEntry[];
 }
 
 export interface LoadedConfig {

@@ -219,23 +219,23 @@ th {
   box-shadow: inset 0 -1px var(--line);
 }
 
-th:nth-child(1) {
+th.check {
   width: 38px;
 }
 
-th:nth-child(3) {
-  width: 19%;
+th.branch {
+  width: 24%;
 }
 
-th:nth-child(4) {
+th.changes {
   width: 90px;
 }
 
-th:nth-child(5) {
+th.key {
   width: 100px;
 }
 
-th:nth-child(6) {
+th.result {
   width: 142px;
 }
 
@@ -247,22 +247,78 @@ th:nth-child(6) {
   margin: 3px 0 0;
 }
 
-tbody tr:not(.problem) {
+tr.group,
+tr.repo {
   border-top: 1px solid var(--line);
   cursor: default;
 }
 
-tbody tr:not(.problem):hover {
+tr.group {
+  background: var(--panel);
+}
+
+tr.group:hover,
+tr.repo:hover {
   background: var(--hover);
 }
 
-tbody tr.current:not(.problem) {
+tr.repo.current {
   background: var(--selected);
 }
 
 .name .link {
   color: inherit;
   font-weight: 600;
+  text-align: left;
+  white-space: normal;
+}
+
+.name .link:hover:enabled {
+  background: none;
+}
+
+.group .title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.group .title .link {
+  font-size: 14px;
+}
+
+.group .title .rename {
+  visibility: hidden;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.group:hover .rename,
+.group:focus-within .rename {
+  visibility: visible;
+}
+
+.group .title input {
+  width: 200px;
+  max-width: 100%;
+  padding: 1px 6px;
+}
+
+.arrow {
+  display: inline-block;
+  margin: 0 8px 2px 2px;
+  border: 4px solid transparent;
+  border-right-width: 0;
+  border-left: 6px solid var(--muted);
+}
+
+[aria-expanded="true"] > .arrow {
+  transform: rotate(90deg);
+}
+
+.repo .name {
+  padding-left: 24px;
 }
 
 .result {

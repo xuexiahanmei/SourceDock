@@ -3,6 +3,7 @@
 同時管理很多 git repo 的 Windows 桌面程式。
 
 - 一次 fetch 或 pull 多個 repo，彼此同時進行；每個 repo 顯示耗時和結果，失敗時顯示 git 的錯誤訊息。
+- 同一個資料夾的 repo 自動排成一組，可以摺疊、改名、整組勾選。
 - 每個 repo 可以指定自己的 SSH 鑰匙。
 - 暫存、提交、推送、clone。
 
