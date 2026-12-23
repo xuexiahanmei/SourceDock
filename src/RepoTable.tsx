@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import type { KeyEntry, RepoEntry } from "./api";
-import type { RepoState, UpdateState } from "./App";
-import { baseName, keyName, seconds } from "./util";
+import type { RepoState, SyncState } from "./App";
+import { baseName, keyName, seconds, SYNC } from "./util";
 
 interface Props {
   entries: RepoEntry[];
@@ -39,14 +39,14 @@ export function RepoTable({ entries, repos, keys, current, onSelect, onCheck }: 
             <th>分支</th>
             <th>變更</th>
             <th>鑰匙</th>
-            <th>更新結果</th>
+            <th>結果</th>
           </tr>
         </thead>
         <tbody>
           {entries.map(({ path, checked }) => {
-            const { status, error, update } = repos[path] ?? {};
+            const { status, error, sync } = repos[path] ?? {};
             const problem =
-              error ?? (update?.phase === "done" && !update.result.ok ? update.result.output : null);
+              error ?? (sync?.phase === "done" && !sync.result.ok ? sync.result.output : null);
             const key = status && keyName(status, keys);
             return (
               <Fragment key={path}>
@@ -71,7 +71,7 @@ export function RepoTable({ entries, repos, keys, current, onSelect, onCheck }: 
                     {status && (status.branch ?? <span className="muted">未在分支上</span>)}
                     {!!status?.ahead && <span title="還沒推送的 commit"> ↑{status.ahead}</span>}
                     {!!status?.behind && (
-                      <span title="還沒更新的 commit（以上次連線時為準）"> ↓{status.behind}</span>
+                      <span title="還沒 pull 的 commit（以上次連線時為準）"> ↓{status.behind}</span>
                     )}
                   </td>
                   <td>
@@ -80,7 +80,7 @@ export function RepoTable({ entries, repos, keys, current, onSelect, onCheck }: 
                   </td>
                   <td>{key ?? <span className="muted">{status && "預設"}</span>}</td>
                   <td className="result">
-                    <UpdateResult update={update} />
+                    <SyncResult sync={sync} />
                   </td>
                 </tr>
                 {problem && (
@@ -100,24 +100,37 @@ export function RepoTable({ entries, repos, keys, current, onSelect, onCheck }: 
   );
 }
 
-function UpdateResult({ update }: { update?: UpdateState }) {
-  if (!update) return null;
-  if (update.phase === "queued") return <span className="muted">等待中</span>;
-  if (update.phase === "running") return <Running since={update.startedAt} />;
-  const time = seconds(update.result.durationMs);
-  if (!update.result.ok) return <span className="bad">失敗，{time}</span>;
+function SyncResult({ sync }: { sync?: SyncState }) {
+  if (!sync) return null;
+  const { name } = SYNC[sync.kind];
+  if (sync.phase === "queued") return <span className="muted">等待 {name}</span>;
+  if (sync.phase === "running") return <Running name={name} since={sync.startedAt} />;
+  const { ok, updated, durationMs } = sync.result;
+  const time = seconds(durationMs);
+  if (!ok) {
+    return (
+      <span className="bad">
+        {name} 失敗，{time}
+      </span>
+    );
+  }
+  const outcome = sync.kind === "fetch" ? "已 fetch" : updated ? "已更新" : "已是最新";
   return (
     <span className="good">
-      {update.result.updated ? "已更新" : "已是最新"}，{time}
+      {outcome}，{time}
     </span>
   );
 }
 
-function Running({ since }: { since: number }) {
+function Running({ name, since }: { name: string; since: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 100);
     return () => clearInterval(timer);
   }, []);
-  return <span className="running">更新中，{seconds(Math.max(0, now - since))}</span>;
+  return (
+    <span className="running">
+      {name} 中，{seconds(Math.max(0, now - since))}
+    </span>
+  );
 }

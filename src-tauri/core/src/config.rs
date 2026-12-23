@@ -20,7 +20,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepoEntry {
     pub path: String,
-    /// Whether the repository takes part in "update checked".
+    /// Whether the repository takes part when all checked ones are fetched or pulled.
     pub checked: bool,
 }
 

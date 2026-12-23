@@ -128,6 +128,12 @@ async fn commit(
 }
 
 #[tauri::command]
+async fn fetch(state: State<'_, AppState>, repo: PathBuf) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.fetch(&repo)).await
+}
+
+#[tauri::command]
 async fn pull(state: State<'_, AppState>, repo: PathBuf) -> Result<PullResult, String> {
     let git = state.git();
     blocking(move || git.pull(&repo)).await
@@ -200,6 +206,7 @@ fn main() {
             stage,
             unstage,
             commit,
+            fetch,
             pull,
             push,
             set_key,

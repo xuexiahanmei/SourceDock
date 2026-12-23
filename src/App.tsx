@@ -5,7 +5,6 @@ import {
   type Config,
   type LoadedConfig,
   type OpResult,
-  type PullResult,
   type RepoStatus,
 } from "./api";
 import { AddReposDialog } from "./dialogs/AddReposDialog";
@@ -14,21 +13,24 @@ import { KeysDialog } from "./dialogs/KeysDialog";
 import { SettingsDialog } from "./dialogs/SettingsDialog";
 import { RepoDetail } from "./RepoDetail";
 import { RepoTable } from "./RepoTable";
-import { runPool, samePath, seconds, UPDATE_HINT } from "./util";
+import { runPool, samePath, seconds, SYNC, type SyncKind } from "./util";
 
 /** How many repositories are worked on at the same time. */
 const MAX_PARALLEL = 8;
 
-export type UpdateState =
+/** A fetch or pull, and how far it is. */
+export type SyncState = { kind: SyncKind } & (
   | { phase: "queued" }
   | { phase: "running"; startedAt: number }
-  | { phase: "done"; result: PullResult };
+  /** Only a pull tells whether the branch was `updated`. */
+  | { phase: "done"; result: OpResult & { updated?: boolean } }
+);
 
 export interface RepoState {
   status?: RepoStatus;
   /** Why the status could not be read. */
   error?: string;
-  update?: UpdateState;
+  sync?: SyncState;
   /** An operation from the detail panel is running. */
   busy?: boolean;
   /** What that operation reported. */
@@ -38,11 +40,12 @@ export interface RepoState {
 }
 
 /** Whether something is changing the repository, or is about to. */
-const isBusy = ({ busy, update }: RepoState = {}) =>
-  !!busy || update?.phase === "queued" || update?.phase === "running";
+const isBusy = ({ busy, sync }: RepoState = {}) =>
+  !!busy || sync?.phase === "queued" || sync?.phase === "running";
 
-/** Updates that were started together. */
+/** Repositories that are fetched or pulled together. */
 interface Batch {
+  kind: SyncKind;
   paths: string[];
   /** Set when all of them have finished. */
   ms?: number;
@@ -164,23 +167,23 @@ function Workspace(initial: LoadedConfig) {
     void changeConfig(({ repos }) => ({ repos: repos.filter((repo) => repo.path !== path) }));
   }
 
-  async function update(paths: string[]) {
+  async function sync(kind: SyncKind, paths: string[]) {
     const startedAt = performance.now();
-    const batch: Batch = { paths };
+    const batch: Batch = { kind, paths };
     setBatch(batch);
-    paths.forEach((path) => patch(path, { update: { phase: "queued" } }));
+    paths.forEach((path) => patch(path, { sync: { kind, phase: "queued" } }));
 
     await runPool(paths, MAX_PARALLEL, async (path) => {
-      patch(path, { update: { phase: "running", startedAt: Date.now() } });
-      const result = await api.pull(path).catch((e) => ({ ...failure(e), updated: false }));
-      patch(path, { update: { phase: "done", result } });
-      // The next update does not have to wait for this one's new status.
+      patch(path, { sync: { kind, phase: "running", startedAt: Date.now() } });
+      const result = await api[kind](path).catch(failure);
+      patch(path, { sync: { kind, phase: "done", result } });
+      // The next repository does not have to wait for this one's new status.
       void refresh(path);
     });
 
     const ms = performance.now() - startedAt;
-    // The user may have started another update in the meantime.
-    setBatch((shown) => (shown === batch ? { paths, ms } : shown));
+    // The user may have started another one in the meantime.
+    setBatch((shown) => (shown === batch ? { ...batch, ms } : shown));
   }
 
   /** Runs an operation of the detail panel. Resolves to what it reported, if anything. */
@@ -216,7 +219,7 @@ function Workspace(initial: LoadedConfig) {
   }
 
   const checked = config.repos.filter((repo) => repo.checked).map((repo) => repo.path);
-  const updatable = checked.filter((path) => !isBusy(repos[path]));
+  const ready = checked.filter((path) => !isBusy(repos[path]));
   const currentState = (current && repos[current]) || {};
   const branch = currentState.status?.branch ?? null;
   const closeDialog = () => setDialog(null);
@@ -224,14 +227,17 @@ function Workspace(initial: LoadedConfig) {
   return (
     <div className="app">
       <header className="toolbar">
-        <button
-          className="primary"
-          title={UPDATE_HINT}
-          disabled={updatable.length === 0}
-          onClick={() => update(updatable)}
-        >
-          更新勾選的 {checked.length} 個 repo
-        </button>
+        {(["fetch", "pull"] as const).map((kind) => (
+          <button
+            key={kind}
+            className="primary"
+            title={SYNC[kind].hint}
+            disabled={ready.length === 0}
+            onClick={() => sync(kind, ready)}
+          >
+            {SYNC[kind].name} 勾選的 {checked.length} 個
+          </button>
+        ))}
         <button title="F5" disabled={config.repos.length === 0} onClick={() => refreshAll()}>
           重新整理狀態
         </button>
@@ -281,7 +287,7 @@ function Workspace(initial: LoadedConfig) {
             state={currentState}
             keys={config.keys}
             disabled={isBusy(currentState)}
-            onPull={() => update([current])}
+            onSync={(kind) => sync(kind, [current])}
             onPush={(remote, branch, setUpstream) =>
               act(current, "推送", () => api.push(current, remote, branch, setUpstream))
             }
@@ -340,19 +346,20 @@ function Workspace(initial: LoadedConfig) {
 }
 
 function BatchSummary({ batch, repos }: { batch: Batch; repos: Record<string, RepoState> }) {
-  const updates = batch.paths.map((path) => repos[path]?.update);
-  const results = updates.flatMap((update) => (update?.phase === "done" ? update.result : []));
+  const syncs = batch.paths.map((path) => repos[path]?.sync);
+  const results = syncs.flatMap((sync) => (sync?.phase === "done" ? sync.result : []));
+  const { name } = SYNC[batch.kind];
   const failed = results.filter((result) => !result.ok).length;
   if (batch.ms === undefined) {
     return (
       <span role="status">
-        更新中 {results.length}/{batch.paths.length}
+        {name} 中 {results.length}/{batch.paths.length}
       </span>
     );
   }
   return (
     <span role="status">
-      {results.length - failed} 個成功
+      {name}：{results.length - failed} 個成功
       {failed > 0 && <span className="bad">、{failed} 個失敗</span>}，共 {seconds(batch.ms)}
     </span>
   );

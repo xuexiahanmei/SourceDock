@@ -326,6 +326,35 @@ fn nothing_happens_to_a_repository_around_the_folder() {
 }
 
 #[test]
+fn fetch_changes_neither_the_branch_nor_the_files() {
+    let server = Server::new();
+    let repo = server.clone("work");
+    let old_head = head(&repo);
+    write(&repo, "readme.txt", "changed, not committed\n");
+    server.publish("new.txt", "x");
+
+    let app = Git::new("");
+    let fetch = app.fetch(&repo);
+    assert!(fetch.ok, "{}", fetch.output);
+    assert_eq!(head(&repo), old_head);
+    assert!(!repo.join("new.txt").exists());
+    let content = fs::read_to_string(repo.join("readme.txt")).unwrap();
+    assert_eq!(content, "changed, not committed\n");
+    // But the news is there, and a pull can use it.
+    assert_eq!(app.status(&repo, false).unwrap().behind, 1);
+    assert!(app.pull(&repo).updated);
+    assert!(repo.join("new.txt").exists());
+
+    fs::rename(server.path(), server.dir.path().join("gone.git")).unwrap();
+    let fetch = app.fetch(&repo);
+    assert!(
+        !fetch.ok && fetch.output.contains("server.git"),
+        "{}",
+        fetch.output
+    );
+}
+
+#[test]
 fn pull_works_beside_unrelated_uncommitted_work() {
     let server = Server::new();
     let repo = server.clone("work");

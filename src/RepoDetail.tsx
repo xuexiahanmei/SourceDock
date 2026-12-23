@@ -1,13 +1,13 @@
 import type { FileChange, KeyEntry, RepoStatus } from "./api";
 import type { RepoState } from "./App";
-import { baseName, keyName, samePath, UPDATE_HINT } from "./util";
+import { baseName, keyName, samePath, SYNC, type SyncKind } from "./util";
 
 interface Props {
   path: string;
   state: RepoState;
   keys: KeyEntry[];
   disabled: boolean;
-  onPull: () => void;
+  onSync: (kind: SyncKind) => void;
   onPush: (remote: string, branch: string, setUpstream: boolean) => void;
   onStage: (files: FileChange[]) => void;
   onUnstage: (paths: string[]) => void;
@@ -73,11 +73,19 @@ export function RepoDetail(props: Props) {
 
           <div className="actions">
             <button
-              title={UPDATE_HINT}
-              onClick={props.onPull}
-              disabled={disabled || !status.upstream}
+              title={SYNC.fetch.hint}
+              onClick={() => props.onSync("fetch")}
+              disabled={disabled || !remote}
             >
-              更新{status.behind > 0 && ` ${status.behind}`}
+              {SYNC.fetch.name}
+            </button>
+            <button
+              title={SYNC.pull.hint}
+              onClick={() => props.onSync("pull")}
+              disabled={disabled || !upstream}
+            >
+              {SYNC.pull.name}
+              {status.behind > 0 && ` ${status.behind}`}
             </button>
             <button onClick={push} disabled={disabled || !target}>
               {target && isNew ? `推送並建立 ${target}` : "推送"}

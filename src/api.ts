@@ -3,7 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 export interface RepoEntry {
   path: string;
-  /** Whether the repository takes part in "update checked". */
+  /** Whether the repository takes part when all checked ones are fetched or pulled. */
   checked: boolean;
 }
 
@@ -78,6 +78,8 @@ export const api = {
   /** Fails unless `branch` is the current branch. */
   commit: (repo: string, branch: string | null, message: string) =>
     invoke<OpResult>("commit", { repo, branch, message }),
+  /** Changes neither the local branches nor the files. */
+  fetch: (repo: string) => invoke<OpResult>("fetch", { repo }),
   pull: (repo: string) => invoke<PullResult>("pull", { repo }),
   /** Pushes to the branch of the same name, which is created if necessary. */
   push: (repo: string, remote: string, branch: string, setUpstream: boolean) =>

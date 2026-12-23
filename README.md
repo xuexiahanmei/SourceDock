@@ -2,9 +2,9 @@
 
 同時管理很多 git repo 的 Windows 桌面程式。
 
-- 一次更新多個 repo，彼此同時進行；每個 repo 顯示耗時和結果，失敗時顯示 git 的錯誤訊息。
+- 一次 fetch 或 pull 多個 repo，彼此同時進行；每個 repo 顯示耗時和結果，失敗時顯示 git 的錯誤訊息。
 - 每個 repo 可以指定自己的 SSH 鑰匙。
-- 暫存、提交、更新、推送、clone。
+- 暫存、提交、推送、clone。
 
 ## 使用條件
 
@@ -36,12 +36,14 @@ cargo test -p sourcedock-core
 
 ## 運作方式
 
-**更新**：先執行 `git fetch`，再用 `git merge --ff-only` 前進到上游分支，最多 8 個 repo 同時進行。以下情況會拒絕更新並保留原狀：
+**Fetch**：執行 `git fetch`，只下載遠端的新 commit，不改變本機的分支和檔案。
+
+**Pull**：先執行 `git fetch`，再用 `git merge --ff-only` 把目前的分支前進到上游分支。以下情況會拒絕並保留原狀：
 
 - 本機和遠端各有對方沒有的 commit。
-- 更新會蓋掉本機檔案，包括未提交的修改和被 `.gitignore` 忽略的檔案。`git pull` 會直接蓋掉後者，所以這裡不用它。
+- 會蓋掉本機檔案，包括未提交的修改和被 `.gitignore` 忽略的檔案。`git pull` 會直接蓋掉後者，所以這裡不用它。
 
-submodule 不會一起更新。
+兩者最多 8 個 repo 同時進行，submodule 不會一起更新。
 
 **推送**：只推送畫面上的分支，到畫面上那個遠端的同名分支；`push.default`、`remote.pushDefault` 等設定不影響。
 

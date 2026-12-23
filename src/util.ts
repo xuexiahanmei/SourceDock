@@ -1,6 +1,12 @@
 import type { KeyEntry, RepoStatus } from "./api";
 
-export const UPDATE_HINT = "只往前更新（fast-forward），不會自動合併";
+/** The two ways to get the news from the server. */
+export type SyncKind = "fetch" | "pull";
+
+export const SYNC: Record<SyncKind, { name: string; hint: string }> = {
+  fetch: { name: "Fetch", hint: "只下載遠端的新 commit，不會改變本機的分支和檔案" },
+  pull: { name: "Pull", hint: "先 fetch，再把目前的分支往前更新（fast-forward），不會自動合併" },
+};
 
 export function baseName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;

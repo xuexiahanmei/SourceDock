@@ -190,6 +190,11 @@ impl Git {
         })
     }
 
+    /// Gets the news from the server. Changes neither the local branches nor the files.
+    pub fn fetch(&self, repo: &Path) -> OpResult {
+        OpResult::of(|| self.fetch_remote(repo).map_err(explain))
+    }
+
     /// Fetches, then moves the current branch forward to its upstream. Never merges.
     ///
     /// These are the steps of `git pull --ff-only`, which does not let us protect ignored files.
@@ -201,7 +206,7 @@ impl Git {
             let (fetched, refs, branch) = thread::scope(|scope| {
                 let refs = scope.spawn(move || self.output(refs, None));
                 let branch = scope.spawn(|| self.branch_and_upstream(repo));
-                let fetched = self.fetch(repo);
+                let fetched = self.fetch_remote(repo);
                 let refs = refs.join().expect("reading HEAD panicked");
                 (fetched, refs, branch.join().expect("reading HEAD panicked"))
             });
@@ -246,7 +251,7 @@ impl Git {
                 self.read(Some(repo), &["rev-parse", &format!("refs/heads/{branch}")])?;
             if !has_news(&new_head) {
                 return Err(format!(
-                    "更新時剛好切換了分支，所以「{branch}」沒有更新，新的內容可能進了切換後的分支。\
+                    "Pull 時剛好切換了分支，所以「{branch}」沒有更新，新的內容可能進了切換後的分支。\
                      請檢查這兩個分支。"
                 ));
             }
@@ -429,10 +434,10 @@ impl Git {
     }
 
     /// Fetches from the remote of the current branch.
-    fn fetch(&self, repo: &Path) -> Result<String, String> {
+    fn fetch_remote(&self, repo: &Path) -> Result<String, String> {
         let fetch = || {
             let mut cmd = self.network_command(repo);
-            // Git's automatic maintenance can wait for the next step.
+            // Git's automatic maintenance can wait for the next merge or commit.
             cmd.args(["fetch", "--no-recurse-submodules", "--no-auto-gc"]);
             self.run(cmd, None)
         };
@@ -604,7 +609,7 @@ fn read_while_running(stream: Receiver<Vec<u8>>, git: &mut Child) -> impl Iterat
 fn fetched_commit<'a>(fetch_head: &'a str, upstream: &str) -> Result<&'a str, String> {
     if upstream.is_empty() || upstream.contains('\n') {
         return Err(
-            "沒有可以更新的來源：目前不在分支上、分支沒有設定上游，或設定了多個上游。".to_owned(),
+            "沒有可以 pull 的來源：目前不在分支上、分支沒有設定上游，或設定了多個上游。".to_owned(),
         );
     }
     let mut kinds = ["refs/heads/", "refs/tags/"].into_iter();
