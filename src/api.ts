@@ -1,0 +1,99 @@
+// Typed access to the commands in src-tauri/src/main.rs.
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+export interface RepoEntry {
+  path: string;
+  /** Whether the repository takes part in "update checked". */
+  checked: boolean;
+}
+
+export interface KeyEntry {
+  name: string;
+  path: string;
+}
+
+export interface Config {
+  /** Empty means `git` from PATH. */
+  gitPath: string;
+  repos: RepoEntry[];
+  keys: KeyEntry[];
+}
+
+export interface LoadedConfig {
+  config: Config;
+  /** A problem found while loading. */
+  notice: string | null;
+}
+
+export interface FileChange {
+  path: string;
+  origPath: string | null;
+  staged: string | null;
+  unstaged: string | null;
+  conflicted: boolean;
+}
+
+export interface RepoStatus {
+  head: string | null;
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  changed: number;
+  conflicted: number;
+  /** Null unless the files were requested. */
+  files: FileChange[] | null;
+  remote: string | null;
+  remoteUrl: string | null;
+  sshCommand: string | null;
+  /** The key, if `sshCommand` cannot use any other. */
+  keyPath: string | null;
+}
+
+export interface OpResult {
+  ok: boolean;
+  durationMs: number;
+  output: string;
+}
+
+export interface PullResult extends OpResult {
+  /** Whether the current branch has moved. */
+  updated: boolean;
+}
+
+export const api = {
+  getConfig: () => invoke<LoadedConfig>("get_config"),
+  saveConfig: (config: Config) => invoke<void>("save_config", { config }),
+  gitVersion: (gitPath: string) => invoke<string>("git_version", { gitPath }),
+  checkKey: (path: string) => invoke<string>("check_key", { path }),
+  findRepos: (path: string) => invoke<string[]>("find_repos", { path }),
+  repoStatus: (repo: string, withFiles: boolean) =>
+    invoke<RepoStatus>("repo_status", { repo, withFiles }),
+  stage: (repo: string, files: FileChange[]) => {
+    const paths = (untracked: boolean) =>
+      files.filter((file) => (file.unstaged === "?") === untracked).map((file) => file.path);
+    return invoke<void>("stage", { repo, tracked: paths(false), untracked: paths(true) });
+  },
+  unstage: (repo: string, paths: string[]) => invoke<void>("unstage", { repo, paths }),
+  /** Fails unless `branch` is the current branch. */
+  commit: (repo: string, branch: string | null, message: string) =>
+    invoke<OpResult>("commit", { repo, branch, message }),
+  pull: (repo: string) => invoke<PullResult>("pull", { repo }),
+  /** Pushes to the branch of the same name, which is created if necessary. */
+  push: (repo: string, remote: string, branch: string, setUpstream: boolean) =>
+    invoke<OpResult>("push", { repo, remote, branch, setUpstream }),
+  /** Resolves to a warning when the key will not be used as expected. */
+  setKey: (repo: string, key: string | null) =>
+    invoke<string | null>("set_key", { repo, key }),
+  /** When it worked, the output is empty or a warning. */
+  cloneRepo: (
+    url: string,
+    dest: string,
+    key: string | null,
+    showProgress: (line: string) => void,
+  ) => {
+    const onProgress = new Channel<string>();
+    onProgress.onmessage = showProgress;
+    return invoke<OpResult>("clone_repo", { url, dest, key, onProgress });
+  },
+};

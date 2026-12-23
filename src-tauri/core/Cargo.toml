@@ -1,0 +1,12 @@
+[package]
+name = "sourcedock-core"
+version = "0.1.0"
+description = "Git, SSH key and settings logic of SourceDock"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

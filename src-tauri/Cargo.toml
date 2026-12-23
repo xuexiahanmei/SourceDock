@@ -1,0 +1,20 @@
+[workspace]
+members = ["core"]
+
+[package]
+name = "sourcedock"
+version = "0.1.0"
+description = "A fast git client for working with many repositories"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+sourcedock-core = { path = "core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+strip = true
