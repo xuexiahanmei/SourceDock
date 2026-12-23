@@ -47,7 +47,7 @@ cargo test -p sourcedock-core
 
 兩者最多 8 個 repo 同時進行，submodule 不會一起更新。
 
-**線圖**：顯示所有本機分支、遠端分支和標籤的 commit，先讀最新的 1000 個，可以再往前載入。遠端的部分以上次 fetch 或 pull 時為準。
+**線圖**：顯示所有本機分支、遠端分支和標籤的 commit，先讀最新的 1000 個，可以再往前載入。遠端的部分以上次 fetch 或 pull 時為準。讀過的線圖會留在記憶體裡，再點同一個 repo 時立刻顯示，同時在背景重讀；fetch 和 pull 完成後也會先在背景讀好。關閉程式後不保留。
 
 **推送**：只推送畫面上的分支，到畫面上那個遠端的同名分支；`push.default`、`remote.pushDefault` 等設定不影響。
 

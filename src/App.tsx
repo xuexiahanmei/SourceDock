@@ -3,11 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   type Config,
+  type Graph,
   type GroupEntry,
   type LoadedConfig,
   type OpResult,
   type RepoStatus,
 } from "./api";
+import { GRAPH_STEP } from "./CommitGraph";
 import { AddReposDialog } from "./dialogs/AddReposDialog";
 import { CloneDialog } from "./dialogs/CloneDialog";
 import { KeysDialog } from "./dialogs/KeysDialog";
@@ -39,6 +41,10 @@ export interface RepoState {
   status?: RepoStatus;
   /** Why the status could not be read. */
   error?: string;
+  /** What was read last. It is shown at once while a newer one is being read. */
+  graph?: Graph;
+  /** Why the graph could not be read the last time. */
+  graphError?: string;
   sync?: SyncState;
   /** An operation from the detail panel is running. */
   busy?: boolean;
@@ -86,6 +92,8 @@ function Workspace(initial: LoadedConfig) {
   const latest = useRef({ config, repos, current });
   latest.current = { config, repos, current };
   const refreshIds = useRef<Record<string, number>>({});
+  /** For each graph: how many commits to read, the latest request, and the one that is shown. */
+  const graphReads = useRef<Record<string, { limit: number; latest: number; shown: number }>>({});
   /** The repositories that `refreshAll` is reading, and whether to read them once more. */
   const reading = useRef(new Map<string, boolean>());
 
@@ -106,6 +114,26 @@ function Workspace(initial: LoadedConfig) {
       // A slow, older answer must not replace a newer one.
       if (refreshIds.current[path] === id) patch(path, changes);
       return changes.status;
+    },
+    [patch],
+  );
+
+  const readGraph = useCallback(
+    async (path: string, more = 0) => {
+      const reads = (graphReads.current[path] ??= { limit: GRAPH_STEP, latest: 0, shown: 0 });
+      reads.limit += more;
+      const id = ++reads.latest;
+      let changes: Partial<RepoState>;
+      try {
+        changes = { graph: await api.commitGraph(path, reads.limit), graphError: undefined };
+      } catch (e) {
+        changes = { graphError: String(e) };
+      }
+      // An older answer is better than none while the newest is on its way, but must not replace
+      // a newer one.
+      if (id < reads.shown) return;
+      reads.shown = id;
+      patch(path, changes);
     },
     [patch],
   );
@@ -195,7 +223,11 @@ function Workspace(initial: LoadedConfig) {
       const result = await api[kind](path).catch(failure);
       patch(path, { sync: { kind, phase: "done", result } });
       // The next repository does not have to wait for this one's new status.
-      void refresh(path);
+      void refresh(path).then(() => {
+        // So that the graph is there when the user opens the repository. The one that is open
+        // reads its graph itself.
+        if (path !== latest.current.current) void readGraph(path);
+      });
     });
 
     const ms = performance.now() - startedAt;
@@ -309,6 +341,7 @@ function Workspace(initial: LoadedConfig) {
             state={currentState}
             keys={config.keys}
             disabled={isBusy(currentState)}
+            onReadGraph={readGraph}
             onSync={(kind) => sync(kind, [current])}
             onPush={(remote, branch, setUpstream) =>
               act(current, "推送", () => api.push(current, remote, branch, setUpstream))

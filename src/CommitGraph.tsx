@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type Commit, type CommitRef, type Graph, type RepoStatus } from "./api";
+import type { Commit, CommitRef, Graph, RepoStatus } from "./api";
 import { dateTime } from "./util";
 
 /** How many commits are read at first, and how many more each time the user asks. */
-const STEP = 1000;
+export const GRAPH_STEP = 1000;
 
 /** Height of a row. The style sheet has it as well. */
 const ROW = 26;
@@ -20,40 +20,27 @@ const y = (row: number) => (row + 0.5) * ROW;
 
 interface Props {
   path: string;
+  /** What was read last, which can be older than the status. */
+  graph?: Graph;
+  /** Why it could not be read again. */
+  error?: string;
   /** Read again after everything that may have changed the repository. */
   status: RepoStatus;
   /** Whether the graph can be seen. It is not read again while it cannot. */
   visible: boolean;
+  /** Reads the graph, with `more` commits than before. Must not change between renderings. */
+  onRead: (path: string, more?: number) => void;
 }
 
-export function CommitGraph({ path, status, visible }: Props) {
-  const [limit, setLimit] = useState(STEP);
-  const [graph, setGraph] = useState<Graph | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  /** The number of the latest request, and of the one whose answer is shown. */
-  const requests = useRef({ latest: 0, shown: 0 });
-
+export function CommitGraph({ path, graph, error, status, visible, onRead }: Props) {
   useEffect(() => {
-    if (!visible) return;
-    const id = ++requests.current.latest;
-    const show = (graph: Graph | null, error: string | null) => {
-      // An older answer is better than none while the newest is on its way, but must not replace
-      // a newer one.
-      if (id < requests.current.shown) return;
-      requests.current.shown = id;
-      if (graph) setGraph(graph);
-      setError(error);
-    };
-    api.commitGraph(path, limit).then(
-      (graph) => show(graph, null),
-      (e) => show(null, String(e)),
-    );
-  }, [path, status, visible, limit]);
+    if (visible) onRead(path);
+  }, [path, status, visible, onRead]);
 
   if (error) return <pre className="log bad">{error}</pre>;
   if (!graph) return <p className="muted">讀取線圖中</p>;
   if (graph.commits.length === 0) return <p className="muted">還沒有任何 commit。</p>;
-  return <Drawing graph={graph} onMore={() => setLimit(limit + STEP)} />;
+  return <Drawing graph={graph} onMore={() => onRead(path, GRAPH_STEP)} />;
 }
 
 interface DrawingProps {

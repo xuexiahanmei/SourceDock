@@ -9,6 +9,7 @@ interface Props {
   state: RepoState;
   keys: KeyEntry[];
   disabled: boolean;
+  onReadGraph: (path: string, more?: number) => void;
   onSync: (kind: SyncKind) => void;
   onPush: (remote: string, branch: string, setUpstream: boolean) => void;
   onStage: (files: FileChange[]) => void;
@@ -121,7 +122,14 @@ export function RepoDetail(props: Props) {
 
           {/* Both stay, so that the graph keeps its place while the user looks at the changes. */}
           <div className="panel" role="tabpanel" aria-label="線圖" hidden={tab !== "graph"}>
-            <CommitGraph path={path} status={status} visible={tab === "graph"} />
+            <CommitGraph
+              path={path}
+              graph={state.graph}
+              error={state.graphError}
+              status={status}
+              visible={tab === "graph"}
+              onRead={props.onReadGraph}
+            />
           </div>
           <div className="panel" role="tabpanel" aria-label="變更" hidden={tab !== "changes"}>
             {conflicted.length > 0 && (
