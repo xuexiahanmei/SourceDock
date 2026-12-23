@@ -24,6 +24,13 @@ export function seconds(ms: number) {
   return `${(ms / 1000).toFixed(1)} 秒`;
 }
 
+export function dateTime(secondsSince1970: number) {
+  const date = new Date(secondsSince1970 * 1000);
+  const two = (n: number) => String(n).padStart(2, "0");
+  const day = `${date.getFullYear()}/${two(date.getMonth() + 1)}/${two(date.getDate())}`;
+  return `${day} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
 /** The repositories of one folder. */
 export interface RepoGroup {
   folder: string;

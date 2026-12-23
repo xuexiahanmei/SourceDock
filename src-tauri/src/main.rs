@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use sourcedock_core::config::Config;
 use sourcedock_core::git::{Git, OpResult, PullResult, RepoStatus};
+use sourcedock_core::graph::Graph;
 use sourcedock_core::ssh;
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
@@ -93,6 +94,16 @@ async fn repo_status(
 ) -> Result<RepoStatus, String> {
     let git = state.git();
     blocking(move || git.status(&repo, with_files)).await?
+}
+
+#[tauri::command]
+async fn commit_graph(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    limit: usize,
+) -> Result<Graph, String> {
+    let git = state.git();
+    blocking(move || git.graph(&repo, limit)).await?
 }
 
 #[tauri::command]
@@ -203,6 +214,7 @@ fn main() {
             check_key,
             find_repos,
             repo_status,
+            commit_graph,
             stage,
             unstage,
             commit,

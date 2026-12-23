@@ -290,6 +290,7 @@ function Workspace(initial: LoadedConfig) {
             repos={repos}
             keys={config.keys}
             current={current}
+            compact={current !== null}
             onSelect={select}
             onCheck={(paths, checked) =>
               changeConfig(({ repos }) => ({
@@ -302,6 +303,8 @@ function Workspace(initial: LoadedConfig) {
         )}
         {current && (
           <RepoDetail
+            // Every repository starts with its graph.
+            key={current}
             path={current}
             state={currentState}
             keys={config.keys}
@@ -316,6 +319,7 @@ function Workspace(initial: LoadedConfig) {
             onCommit={(message) => commit(current, branch, message)}
             onSetKey={(key) => setKey(current, key)}
             onRemove={() => removeRepo(current)}
+            onClose={() => setCurrent(null)}
           />
         )}
       </main>

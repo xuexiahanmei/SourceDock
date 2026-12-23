@@ -355,6 +355,81 @@ fn fetch_changes_neither_the_branch_nor_the_files() {
 }
 
 #[test]
+fn graph_shows_all_branches_and_what_was_fetched() {
+    let server = Server::new();
+    let repo = server.clone("work");
+    // Names that git could take for something else, and settings that change what it prints.
+    write(&repo, "HEAD", "x");
+    git(&repo, &["config", "log.showSignature", "true"]);
+    git(&repo, &["config", "log.decorate", "false"]);
+    git(&repo, &["config", "i18n.logOutputEncoding", "big5"]);
+    git(&repo, &["switch", "--quiet", "-c", "功能/一"]);
+    commit_file(&repo, "side.txt", "x");
+    git(
+        &repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "新增 說明"],
+    );
+    git(&repo, &["tag", "v1"]);
+    git(&repo, &["switch", "--quiet", "main"]);
+    git(&repo, &["merge", "--quiet", "--no-ff", "-m", "merge", "v1"]);
+    server.publish("new.txt", "x");
+
+    let app = Git::new("");
+    assert!(app.fetch(&repo).ok);
+    let graph = app.graph(&repo, 100).unwrap();
+    let names = |row: usize| -> Vec<_> {
+        let refs = graph.commits[row].refs.iter();
+        refs.map(|r| (r.name.as_str(), r.current)).collect()
+    };
+    let row = |subject: &str| {
+        let mut commits = graph.commits.iter();
+        commits.position(|c| c.subject == subject).unwrap()
+    };
+    assert_eq!(graph.commits.len(), 5);
+    assert_eq!(graph.commits[row("merge")].id, head(&repo));
+    assert_eq!(names(row("merge")), [("main", true)]);
+    assert_eq!(names(row("new.txt")), [("origin/main", false)]);
+    let mut side = names(row("新增 說明"));
+    side.sort();
+    assert_eq!(side, [("v1", false), ("功能/一", false)]);
+
+    // Every line leads to the parent that git names.
+    for commit in &graph.commits {
+        let parents = git(&repo, &["log", "-1", "--format=%P", &commit.id]);
+        let from = graph
+            .commits
+            .iter()
+            .position(|c| c.id == commit.id)
+            .unwrap();
+        let edges = graph.edges.iter().filter(|edge| edge.from == from);
+        let ends: Vec<_> = edges
+            .map(|e| graph.commits[e.to.unwrap()].id.as_str())
+            .collect();
+        assert_eq!(ends.join(" "), parents);
+    }
+
+    let first = app.graph(&repo, 2).unwrap();
+    assert!(first.more && first.commits.len() == 2);
+}
+
+#[test]
+fn graph_works_without_commits_or_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Git::new("");
+    git(dir.path(), &["init", "--quiet"]);
+    let graph = app.graph(dir.path(), 100).unwrap();
+    assert!(graph.commits.is_empty() && !graph.more);
+
+    let server = Server::new();
+    let repo = server.clone("work");
+    git(&repo, &["switch", "--quiet", "--detach"]);
+    commit_file(&repo, "detached.txt", "x");
+    let graph = app.graph(&repo, 100).unwrap();
+    assert_eq!(graph.commits[0].subject, "detached.txt");
+    assert_eq!(graph.commits[0].refs[0].name, "HEAD");
+}
+
+#[test]
 fn pull_works_beside_unrelated_uncommitted_work() {
     let server = Server::new();
     let repo = server.clone("work");

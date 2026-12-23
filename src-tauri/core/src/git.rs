@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::graph::{self, Graph};
 use crate::ssh::{self, Settings};
 use crate::status::{self, FileChange};
 
@@ -159,6 +160,21 @@ impl Git {
             key_path: ssh_command.as_deref().and_then(ssh::key_in_command),
             ssh_command,
         })
+    }
+
+    /// The newest commits of all branches and tags, at most `limit`.
+    pub fn graph(&self, repo: &Path, limit: usize) -> Result<Graph, String> {
+        let mut cmd = self.command(Some(repo));
+        cmd.args(["log", "-z", "--date-order", "--decorate=full"]);
+        // The user's settings could add text or choose another encoding.
+        cmd.args(["--no-show-signature", "--encoding=UTF-8"]);
+        cmd.arg(format!("--format={}", graph::FORMAT));
+        // One more, to know whether there are more.
+        cmd.arg(format!("--max-count={}", limit.saturating_add(1)));
+        // Before the first commit, there is no HEAD.
+        cmd.args(["--ignore-missing", "HEAD"]);
+        cmd.args(["--branches", "--remotes", "--tags", "--"]);
+        Ok(graph::parse(&self.checked_output(cmd)?.stdout, limit))
     }
 
     /// Stages changed or deleted files that git already tracks, and new files.

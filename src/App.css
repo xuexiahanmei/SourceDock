@@ -194,6 +194,10 @@ main {
   overflow: auto;
 }
 
+.repos.compact {
+  flex: 0 0 clamp(380px, 36%, 520px);
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
@@ -321,6 +325,11 @@ tr.repo.current {
   padding-left: 24px;
 }
 
+.compact .branch {
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .result {
   font-variant-numeric: tabular-nums;
 }
@@ -348,8 +357,9 @@ pre {
 .detail {
   display: flex;
   flex-direction: column;
+  flex: 1;
   gap: 12px;
-  width: 400px;
+  min-width: 0;
   padding: 14px;
   overflow: auto;
   border-left: 1px solid var(--line);
@@ -365,7 +375,212 @@ dialog > header {
 }
 
 .detail h2 {
+  flex: 1;
   overflow-wrap: anywhere;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tabs button {
+  margin-bottom: -1px;
+  border-width: 0 0 2px;
+  border-color: transparent;
+  border-radius: 0;
+  color: var(--muted);
+}
+
+.tabs [aria-selected="true"] {
+  border-color: var(--accent);
+  color: inherit;
+  font-weight: 600;
+}
+
+.panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  /* In a low window, the whole panel scrolls instead. */
+  min-height: 260px;
+}
+
+/* Commit graph */
+
+.graph {
+  flex: 1;
+  min-height: 0;
+  margin: 0 -14px -14px;
+  overflow: auto;
+  container-type: inline-size;
+}
+
+.graph .rows {
+  position: relative;
+  overflow: hidden;
+}
+
+.graph svg {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  pointer-events: none;
+}
+
+.graph ul {
+  position: absolute;
+  right: 0;
+  left: 0;
+}
+
+.graph li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* CommitGraph.tsx has it as well. */
+  height: 26px;
+  margin-left: 10px;
+  padding-right: 14px;
+  white-space: nowrap;
+}
+
+.graph li:hover {
+  background: var(--hover);
+}
+
+.graph li.current {
+  font-weight: 600;
+}
+
+.graph .subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.graph .author {
+  width: 90px;
+  overflow: hidden;
+  color: var(--muted);
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
+.graph time,
+.graph code {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.graph code {
+  font-family: var(--mono);
+}
+
+@container (max-width: 640px) {
+  .graph code {
+    display: none;
+  }
+}
+
+.graph .more {
+  margin: 10px 14px;
+}
+
+.graph path {
+  fill: none;
+  stroke: var(--lane);
+  stroke-width: 2;
+}
+
+.graph circle {
+  fill: var(--lane);
+  stroke: var(--panel);
+  stroke-width: 1.5;
+}
+
+.graph circle.current {
+  fill: var(--panel);
+  stroke: var(--lane);
+  stroke-width: 3;
+}
+
+.lane-0 {
+  --lane: light-dark(#257de0, #338ced);
+}
+
+.lane-1 {
+  --lane: light-dark(#f47230, #e76624);
+}
+
+.lane-2 {
+  --lane: light-dark(#00b894, #00a888);
+}
+
+.lane-3 {
+  --lane: light-dark(#f2a600, #d28e05);
+}
+
+.lane-4 {
+  --lane: light-dark(#ee7fac, #e24d8b);
+}
+
+.lane-5 {
+  --lane: light-dark(#008a17, #0aac23);
+}
+
+.lane-6 {
+  --lane: light-dark(#6a4ce2, #9887ef);
+}
+
+.lane-7 {
+  --lane: light-dark(#ec4647, #eb6263);
+}
+
+.ref {
+  display: inline-block;
+  max-width: 220px;
+  margin-right: 6px;
+  padding: 0 6px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.ref-branch,
+.ref-head {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ref-remote {
+  color: var(--muted);
+}
+
+.ref-tag {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.ref.current {
+  border-color: transparent;
+  background: var(--accent-fill);
+  color: #fff;
+  font-weight: 600;
 }
 
 dl {

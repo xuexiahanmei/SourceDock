@@ -1,5 +1,7 @@
+import { useState } from "react";
 import type { FileChange, KeyEntry, RepoStatus } from "./api";
 import type { RepoState } from "./App";
+import { CommitGraph } from "./CommitGraph";
 import { baseName, keyName, samePath, SYNC, type SyncKind } from "./util";
 
 interface Props {
@@ -16,11 +18,13 @@ interface Props {
   onCommit: (message: string) => void;
   onSetKey: (key: string | null) => void;
   onRemove: () => void;
+  onClose: () => void;
 }
 
 export function RepoDetail(props: Props) {
   const { path, state, keys, disabled } = props;
   const { status, error, log, draft = "" } = state;
+  const [tab, setTab] = useState<"graph" | "changes">("graph");
 
   const files = status?.files ?? [];
   const staged = files.filter((file) => file.staged && !file.conflicted);
@@ -42,6 +46,9 @@ export function RepoDetail(props: Props) {
         <h2>{baseName(path)}</h2>
         <button className="link" onClick={props.onRemove} disabled={disabled} title="不會刪除檔案">
           從清單移除
+        </button>
+        <button aria-label="收起面板" title="收起面板" onClick={props.onClose}>
+          ✕
         </button>
       </header>
 
@@ -103,67 +110,82 @@ export function RepoDetail(props: Props) {
             </div>
           )}
 
-          {conflicted.length > 0 && (
-            <section>
-              <h3>衝突 {conflicted.length}</h3>
-              <p className="muted">SourceDock 還不能處理衝突，請先用其他工具解決。</p>
-              <FileList files={conflicted} letter={() => "U"} />
-            </section>
-          )}
-          {!status.files && <p className="muted">讀取檔案清單中</p>}
-          <section hidden={!status.files}>
-            <h3>
-              已暫存 {staged.length}
-              {staged.length > 0 && (
-                <button
-                  disabled={disabled}
-                  // Both names of a renamed file have to go back.
-                  onClick={() => props.onUnstage(staged.flatMap(bothPaths))}
-                >
-                  全部取消暫存
-                </button>
-              )}
-            </h3>
-            <FileList
-              files={staged}
-              letter={(file) => file.staged}
-              action="取消暫存"
-              disabled={disabled}
-              onAction={(file) => props.onUnstage(bothPaths(file))}
-            />
-          </section>
-          <section hidden={!status.files}>
-            <h3>
-              未暫存 {unstaged.length}
-              {stageable.length > 0 && (
-                <button disabled={disabled} onClick={() => props.onStage(stageable)}>
-                  全部暫存
-                </button>
-              )}
-            </h3>
-            <FileList
-              files={unstaged}
-              letter={(file) => file.unstaged}
-              action="暫存"
-              disabled={disabled}
-              onAction={(file) => props.onStage([file])}
-            />
-          </section>
-
-          <div className="commit">
-            <textarea
-              aria-label="提交訊息"
-              placeholder="提交訊息"
-              rows={3}
-              value={draft}
-              onChange={(e) => props.onDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && e.ctrlKey) commit();
-              }}
-            />
-            <button className="primary" disabled={!canCommit} onClick={commit} title="Ctrl+Enter">
-              提交 {staged.length} 個檔案
+          <div className="tabs" role="tablist">
+            <button role="tab" aria-selected={tab === "graph"} onClick={() => setTab("graph")}>
+              線圖
             </button>
+            <button role="tab" aria-selected={tab === "changes"} onClick={() => setTab("changes")}>
+              變更 {status.changed > 0 && status.changed}
+            </button>
+          </div>
+
+          {/* Both stay, so that the graph keeps its place while the user looks at the changes. */}
+          <div className="panel" role="tabpanel" aria-label="線圖" hidden={tab !== "graph"}>
+            <CommitGraph path={path} status={status} visible={tab === "graph"} />
+          </div>
+          <div className="panel" role="tabpanel" aria-label="變更" hidden={tab !== "changes"}>
+            {conflicted.length > 0 && (
+              <section>
+                <h3>衝突 {conflicted.length}</h3>
+                <p className="muted">SourceDock 還不能處理衝突，請先用其他工具解決。</p>
+                <FileList files={conflicted} letter={() => "U"} />
+              </section>
+            )}
+            {!status.files && <p className="muted">讀取檔案清單中</p>}
+            <section hidden={!status.files}>
+              <h3>
+                已暫存 {staged.length}
+                {staged.length > 0 && (
+                  <button
+                    disabled={disabled}
+                    // Both names of a renamed file have to go back.
+                    onClick={() => props.onUnstage(staged.flatMap(bothPaths))}
+                  >
+                    全部取消暫存
+                  </button>
+                )}
+              </h3>
+              <FileList
+                files={staged}
+                letter={(file) => file.staged}
+                action="取消暫存"
+                disabled={disabled}
+                onAction={(file) => props.onUnstage(bothPaths(file))}
+              />
+            </section>
+            <section hidden={!status.files}>
+              <h3>
+                未暫存 {unstaged.length}
+                {stageable.length > 0 && (
+                  <button disabled={disabled} onClick={() => props.onStage(stageable)}>
+                    全部暫存
+                  </button>
+                )}
+              </h3>
+              <FileList
+                files={unstaged}
+                letter={(file) => file.unstaged}
+                action="暫存"
+                disabled={disabled}
+                onAction={(file) => props.onStage([file])}
+              />
+            </section>
+
+            <div className="commit">
+              <textarea
+                aria-label="提交訊息"
+                placeholder="提交訊息"
+                rows={3}
+                value={draft}
+                onChange={(e) => props.onDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && e.ctrlKey) commit();
+                }}
+              />
+              <button className="primary" disabled={!canCommit} onClick={commit} title="Ctrl+Enter">
+                提交 {staged.length} 個檔案
+              </button>
+            </div>
           </div>
         </>
       )}

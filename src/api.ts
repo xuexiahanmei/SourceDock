@@ -59,6 +59,43 @@ export interface RepoStatus {
   keyPath: string | null;
 }
 
+export interface CommitRef {
+  /** `head` is HEAD itself, when no branch is checked out. */
+  kind: "head" | "branch" | "remote" | "tag";
+  name: string;
+  /** Whether this is what is checked out. */
+  current: boolean;
+}
+
+export interface Commit {
+  id: string;
+  subject: string;
+  author: string;
+  /** In seconds since 1970. */
+  time: number;
+  refs: CommitRef[];
+  column: number;
+}
+
+/** The line from a commit to one of its parents. */
+export interface Edge {
+  /** Row of the commit. */
+  from: number;
+  /** Row of the parent, or null when it was left out. */
+  to: number | null;
+  /** The column in which the line runs between the two rows. */
+  lane: number;
+}
+
+export interface Graph {
+  /** One per row, children before their parents. */
+  commits: Commit[];
+  edges: Edge[];
+  columns: number;
+  /** Whether there are older commits, which were left out. */
+  more: boolean;
+}
+
 export interface OpResult {
   ok: boolean;
   durationMs: number;
@@ -78,6 +115,8 @@ export const api = {
   findRepos: (path: string) => invoke<string[]>("find_repos", { path }),
   repoStatus: (repo: string, withFiles: boolean) =>
     invoke<RepoStatus>("repo_status", { repo, withFiles }),
+  /** The newest commits of all branches, at most `limit`. */
+  commitGraph: (repo: string, limit: number) => invoke<Graph>("commit_graph", { repo, limit }),
   stage: (repo: string, files: FileChange[]) => {
     const paths = (untracked: boolean) =>
       files.filter((file) => (file.unstaged === "?") === untracked).map((file) => file.path);

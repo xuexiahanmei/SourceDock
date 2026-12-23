@@ -8,6 +8,8 @@ interface Props {
   repos: Record<string, RepoState>;
   keys: KeyEntry[];
   current: string | null;
+  /** Leaves room for the detail panel. */
+  compact: boolean;
   onSelect: (path: string) => void;
   onCheck: (paths: string[], checked: boolean) => void;
   onCollapse: (group: RepoGroup, collapsed: boolean) => void;
@@ -16,9 +18,9 @@ interface Props {
 }
 
 export function RepoTable(props: Props) {
-  const { groups, repos, onCheck } = props;
+  const { groups, repos, compact, onCheck } = props;
   return (
-    <div className="repos">
+    <div className={compact ? "repos compact" : "repos"}>
       <table>
         <thead>
           <tr>
@@ -30,9 +32,9 @@ export function RepoTable(props: Props) {
               />
             </th>
             <th>Repo</th>
-            <th className="branch">分支</th>
+            {!compact && <th className="branch">分支</th>}
             <th className="changes">變更</th>
-            <th className="key">鑰匙</th>
+            {!compact && <th className="key">鑰匙</th>}
             <th className="result">結果</th>
           </tr>
         </thead>
@@ -41,6 +43,7 @@ export function RepoTable(props: Props) {
             <GroupRow
               group={group}
               states={group.entries.map((entry) => repos[entry.path] ?? {})}
+              compact={compact}
               onCheck={onCheck}
               onCollapse={(collapsed) => props.onCollapse(group, collapsed)}
               onRename={(name) => props.onRename(group, name)}
@@ -53,6 +56,7 @@ export function RepoTable(props: Props) {
                   state={repos[entry.path] ?? {}}
                   keys={props.keys}
                   isCurrent={entry.path === props.current}
+                  compact={compact}
                   onSelect={() => props.onSelect(entry.path)}
                   onCheck={onCheck}
                 />
@@ -93,12 +97,13 @@ function CheckAll({ label, entries, onCheck }: CheckAllProps) {
 interface GroupRowProps {
   group: RepoGroup;
   states: RepoState[];
+  compact: boolean;
   onCheck: Props["onCheck"];
   onCollapse: (collapsed: boolean) => void;
   onRename: (name: string) => void;
 }
 
-function GroupRow({ group, states, onCheck, onCollapse, onRename }: GroupRowProps) {
+function GroupRow({ group, states, compact, onCheck, onCollapse, onRename }: GroupRowProps) {
   const { name, folder, collapsed, entries } = group;
   /** What the user is typing as the new name. */
   const [draft, setDraft] = useState<string | null>(null);
@@ -113,7 +118,7 @@ function GroupRow({ group, states, onCheck, onCollapse, onRename }: GroupRowProp
   const changed = sum((status) => status.changed);
   const conflicted = sum((status) => status.conflicted);
   const title = (
-    <td className="name" colSpan={collapsed ? 1 : 5}>
+    <td className="name" colSpan={collapsed ? 1 : compact ? 3 : 5}>
       <div className="title">
         {draft === null ? (
           <>
@@ -155,6 +160,7 @@ function GroupRow({ group, states, onCheck, onCollapse, onRename }: GroupRowProp
       <div className="path" title={folder}>
         {folder}
       </div>
+      {collapsed && compact && <Distance ahead={sum((s) => s.ahead)} behind={sum((s) => s.behind)} />}
     </td>
   );
 
@@ -167,13 +173,15 @@ function GroupRow({ group, states, onCheck, onCollapse, onRename }: GroupRowProp
       {/* The rows below say all this themselves. */}
       {collapsed && (
         <>
-          <td>
-            <Distance ahead={sum((s) => s.ahead)} behind={sum((s) => s.behind)} />
-          </td>
+          {!compact && (
+            <td>
+              <Distance ahead={sum((s) => s.ahead)} behind={sum((s) => s.behind)} />
+            </td>
+          )}
           <td>
             <Changes changed={changed} conflicted={conflicted} />
           </td>
-          <td />
+          {!compact && <td />}
           <td className="result">
             <GroupResult states={states} />
           </td>
@@ -209,15 +217,22 @@ interface RepoRowProps {
   state: RepoState;
   keys: KeyEntry[];
   isCurrent: boolean;
+  compact: boolean;
   onSelect: () => void;
   onCheck: Props["onCheck"];
 }
 
-function RepoRow({ entry, state, keys, isCurrent, onSelect, onCheck }: RepoRowProps) {
+function RepoRow({ entry, state, keys, isCurrent, compact, onSelect, onCheck }: RepoRowProps) {
   const { path, checked } = entry;
   const { status, error, sync } = state;
   const problem = error ?? (sync?.phase === "done" && !sync.result.ok ? sync.result.output : null);
   const key = status && keyName(status, keys);
+  const branch = status && (
+    <>
+      {status.branch ?? <span className="muted">未在分支上</span>}
+      <Distance ahead={status.ahead} behind={status.behind} />
+    </>
+  );
   return (
     <Fragment>
       <tr className={isCurrent ? "repo current" : "repo"} onClick={onSelect}>
@@ -233,19 +248,13 @@ function RepoRow({ entry, state, keys, isCurrent, onSelect, onCheck }: RepoRowPr
           <button className="link" aria-current={isCurrent} title={path}>
             {baseName(path)}
           </button>
+          {compact && <div className="branch">{branch}</div>}
         </td>
-        <td className="branch">
-          {status && (
-            <>
-              {status.branch ?? <span className="muted">未在分支上</span>}
-              <Distance ahead={status.ahead} behind={status.behind} />
-            </>
-          )}
-        </td>
+        {!compact && <td className="branch">{branch}</td>}
         <td className="changes">
           {status && <Changes changed={status.changed} conflicted={status.conflicted} />}
         </td>
-        <td>{key ?? <span className="muted">{status && "預設"}</span>}</td>
+        {!compact && <td>{key ?? <span className="muted">{status && "預設"}</span>}</td>}
         <td className="result">
           <SyncResult sync={sync} />
         </td>
@@ -253,7 +262,7 @@ function RepoRow({ entry, state, keys, isCurrent, onSelect, onCheck }: RepoRowPr
       {problem && (
         <tr className="problem">
           <td />
-          <td colSpan={5}>
+          <td colSpan={compact ? 3 : 5}>
             <pre>{problem}</pre>
           </td>
         </tr>

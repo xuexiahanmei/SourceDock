@@ -4,6 +4,7 @@
 
 - 一次 fetch 或 pull 多個 repo，彼此同時進行；每個 repo 顯示耗時和結果，失敗時顯示 git 的錯誤訊息。
 - 同一個資料夾的 repo 自動排成一組，可以摺疊、改名、整組勾選。
+- 點選 repo 會顯示所有分支的線圖。
 - 每個 repo 可以指定自己的 SSH 鑰匙。
 - 暫存、提交、推送、clone。
 
@@ -33,7 +34,7 @@ cargo test -p sourcedock-core
 |---|---|
 | `src/` | 介面（React + TypeScript） |
 | `src-tauri/src/main.rs` | 視窗，以及介面可以呼叫的指令 |
-| `src-tauri/core/` | 執行 git、解析狀態、鑰匙、設定檔；不依賴 Tauri |
+| `src-tauri/core/` | 執行 git、解析狀態、線圖排版、鑰匙、設定檔；不依賴 Tauri |
 
 ## 運作方式
 
@@ -45,6 +46,8 @@ cargo test -p sourcedock-core
 - 會蓋掉本機檔案，包括未提交的修改和被 `.gitignore` 忽略的檔案。`git pull` 會直接蓋掉後者，所以這裡不用它。
 
 兩者最多 8 個 repo 同時進行，submodule 不會一起更新。
+
+**線圖**：顯示所有本機分支、遠端分支和標籤的 commit，先讀最新的 1000 個，可以再往前載入。遠端的部分以上次 fetch 或 pull 時為準。
 
 **推送**：只推送畫面上的分支，到畫面上那個遠端的同名分支；`push.default`、`remote.pushDefault` 等設定不影響。
 
