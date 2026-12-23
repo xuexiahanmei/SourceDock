@@ -9,6 +9,7 @@
   --muted: light-dark(#5f6878, #9aa3b3);
   --accent: light-dark(#2563c9, #7eabff);
   --accent-fill: light-dark(#2563c9, #3a6fd0);
+  --accent-fill-hover: light-dark(#1b4fa6, #2f5fb8);
   --good: light-dark(#1a7a43, #5fce8f);
   --bad: light-dark(#b8302a, #ff8d85);
   --warn: light-dark(#8f5600, #e9ad55);
@@ -80,7 +81,8 @@ button.primary {
 }
 
 button.primary:hover:enabled {
-  filter: brightness(1.1);
+  /* The hover color of the other buttons is too light for white text. */
+  background: var(--accent-fill-hover);
 }
 
 button.link {
