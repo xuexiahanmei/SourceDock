@@ -1,6 +1,11 @@
-docs/
-
 node_modules/
 dist/
 *.local
 *.log
+
+# Shared knowledge in docs/ is tracked. Handoff notes and one-off local material are not:
+# name a file *handoff*, or put it in any folder called local/ (docs/local/, scripts/local/).
+# This repository is public: account names and anything about work go in docs/local/.
+*handoff*
+*HANDOFF*
+local/
