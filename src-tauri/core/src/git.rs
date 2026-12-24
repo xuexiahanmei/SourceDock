@@ -17,6 +17,14 @@ use crate::graph::{self, Graph};
 use crate::ssh::{self, Settings};
 use crate::status::{self, FileChange};
 
+mod branches;
+mod operation;
+mod work_tree;
+
+pub use branches::{Branch, Comparison};
+use operation::operation;
+pub use operation::{Operation, OperationKind, Resume, Side};
+
 pub struct Git {
     exe: PathBuf,
 }
@@ -70,6 +78,8 @@ pub struct RepoStatus {
     /// The repository's own `core.sshCommand`, and the key if it is tied to one.
     pub ssh_command: Option<String>,
     pub key_path: Option<String>,
+    /// A merge or rebase that waits for the user.
+    pub operation: Option<Operation>,
 }
 
 impl Git {
@@ -159,6 +169,7 @@ impl Git {
             remote,
             key_path: ssh_command.as_deref().and_then(ssh::key_in_command),
             ssh_command,
+            operation: operation(repo),
         })
     }
 
@@ -200,6 +211,12 @@ impl Git {
     pub fn commit(&self, repo: &Path, branch: Option<&str>, message: &str) -> OpResult {
         OpResult::of(|| {
             self.expect_branch(repo, branch.unwrap_or_default())?;
+            // Then this is the commit that ends a merge.
+            if operation(repo).is_some() {
+                let merged = self.merged_files(repo)?;
+                self.work_tree(repo)?
+                    .refuse_unstaged("提交", merged, false)?;
+            }
             let mut cmd = self.command(Some(repo));
             cmd.args(["commit", "--file=-"]);
             self.run(cmd, Some(message))
@@ -484,6 +501,12 @@ impl Git {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         cmd.stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+        // To git, this means that messages stay as they are. An editor would wait for the user,
+        // who may not even see it.
+        cmd.env("GIT_EDITOR", ":");
+        // Some builds of git speak other languages, but here, its messages are only known in
+        // English.
+        cmd.env("LANGUAGE", "en");
         // Inherited from a git hook, these would point every command at another repository.
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
             cmd.env_remove(name);
@@ -499,6 +522,15 @@ impl Git {
             }
         }
         cmd
+    }
+
+    /// Runs a command that prints a list with `-z`.
+    fn list(&self, repo: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+        let mut cmd = self.command(Some(repo));
+        cmd.args(args);
+        let out = self.checked_output(cmd)?;
+        let list = String::from_utf8_lossy(&out.stdout);
+        Ok(list.split_terminator('\0').map(str::to_owned).collect())
     }
 
     /// Runs a command and returns its trimmed output, or git's error message.
@@ -650,6 +682,33 @@ fn fetched_commit<'a>(fetch_head: &'a str, upstream: &str) -> Result<&'a str, St
 
 /// Adds advice to messages that do not say what to do.
 fn explain(message: String) -> String {
+    let advice = advice(&message);
+    with_advice(message, advice)
+}
+
+/// The advice comes first, because the end of a long message is out of sight.
+fn with_advice(message: String, advice: Option<&str>) -> String {
+    match advice {
+        Some(advice) => format!("{advice}\n\n{message}"),
+        None => message,
+    }
+}
+
+/// Adds notes and advice to a failure. With a note, even what git calls a success is a failure.
+fn noted(result: Result<String, String>, mut notes: Vec<String>) -> Result<String, String> {
+    match result {
+        Ok(message) if notes.is_empty() => Ok(message),
+        Ok(message) | Err(message) => {
+            notes.push(explain(message));
+            Err(notes.join("\n\n"))
+        }
+    }
+}
+
+const UNFINISHED: &str = "這個 repo 有還沒解決的衝突，或還沒完成的操作（例如 merge），所以沒有執行。\
+                          請先處理完，再試一次。";
+
+fn advice(message: &str) -> Option<&'static str> {
     let advice = if message.contains("Host key verification failed") {
         "SourceDock 無法詢問是否信任這個主機。請先在終端機連線一次（例如在這個 repo 執行 git fetch），\
          確認主機指紋後再回來重試。"
@@ -660,24 +719,56 @@ fn explain(message: String) -> String {
         "找不到這個主機，可能是網路不通。\
          如果它是 SSH 設定檔裡的別名，請重新指定一次這個 repo 的鑰匙。"
     } else if message.contains("Not possible to fast-forward") {
-        "本機和遠端各有對方沒有的 commit。SourceDock 不會自動合併，請用其他工具合併或 rebase。"
+        "本機和遠端各有對方沒有的 commit，所以沒有更新。請用「Merge」或「Rebase」接上遠端的分支。\
+         如果是因為剛 rebase 過已經推送的 commit，請改用 git push --force-with-lease 推送。"
+    } else if message.contains("[rejected]") && message.contains("failed to push") {
+        "遠端有本機沒有的 commit，所以沒有推送。請先 Pull；如果兩邊都有新的 commit，\
+         請用「Merge」或「Rebase」接上遠端的分支。\
+         如果是因為剛 rebase 過已經推送的 commit，請改用 git push --force-with-lease 推送。"
+    } else if message.contains("Exiting because of")
+        || message.contains("cannot switch branch while")
+    {
+        UNFINISHED
+    } else if message.contains("You must edit all merge conflicts") {
+        "還有修改沒有暫存，所以沒有繼續。如果它們屬於這個 commit，\
+         請在「變更」分頁暫存它們，再按「繼續」；如果不是，請先還原它們。"
+    } else if message.contains("cannot rebase: You have unstaged changes") {
+        "git 一直把某些檔案當成已修改，所以沒辦法 rebase。\
+         通常是檔案的換行格式和 .gitattributes 的設定不一致。\
+         請先提交「變更」分頁裡你沒有改過、卻列出來的檔案，再試一次。"
+    } else if message.contains("untracked working tree files would be") {
+        "下列檔案沒有受 git 管理，而 git 要在同一個位置寫入檔案，所以停了下來。\
+         請先把它們移到別的地方，再試一次。"
+    } else if message.contains("Your local changes to the following files would be overwritten") {
+        "下列檔案有還沒提交的修改，而 git 要改寫它們，所以停了下來。請先提交這些修改，再試一次。"
+    } else if message.contains("Filename too long") {
+        "檔案的路徑太長，Windows 沒辦法建立。\
+         請先在終端機執行 git config --global core.longpaths true，再試一次。"
+    } else if message.contains("unable to unlink") || message.contains("unable to create file") {
+        "git 沒辦法寫入或刪除檔案，可能是其他程式正在使用它。請關閉那個程式，再試一次。"
     } else {
-        return message;
+        return None;
     };
-    format!("{message}\n\n{advice}")
+    Some(advice)
 }
 
 /// Everything a command printed, for showing to the user.
 fn text(out: &Output) -> String {
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    format!("{}\n{}", stdout.trim(), stderr.trim())
+    format!("{}\n{}", on_screen(&out.stdout), on_screen(&out.stderr))
         .trim()
         .to_owned()
 }
 
-/// Reports each progress line as it arrives and returns the text a terminal would end up
-/// showing, where a line ending in `\r` is overwritten by the next one.
+/// The text a terminal would end up showing, where a line ending in `\r` is overwritten by the
+/// next one.
+fn on_screen(printed: &[u8]) -> String {
+    let printed = String::from_utf8_lossy(printed);
+    let visible = |line: &str| line.trim_end().rsplit('\r').next().unwrap_or("").to_owned();
+    let lines: Vec<String> = printed.lines().map(visible).collect();
+    lines.join("\n").trim().to_owned()
+}
+
+/// Reports each progress line as it arrives and returns the text that stays on the screen.
 fn read_progress(
     parts: impl Iterator<Item = Vec<u8>>,
     mut on_progress: impl FnMut(&str),
@@ -694,10 +785,7 @@ fn read_progress(
         }
         all.push(byte);
     }
-    let all = String::from_utf8_lossy(&all);
-    let visible = |line: &str| line.trim_end().rsplit('\r').next().unwrap_or("").to_owned();
-    let lines: Vec<String> = all.lines().map(visible).collect();
-    lines.join("\n").trim().to_owned()
+    on_screen(&all)
 }
 
 #[cfg(test)]

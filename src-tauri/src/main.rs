@@ -9,7 +9,9 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use sourcedock_core::config::Config;
-use sourcedock_core::git::{Git, OpResult, PullResult, RepoStatus};
+use sourcedock_core::git::{
+    Branch, Comparison, Git, OpResult, Operation, PullResult, RepoStatus, Resume, Side,
+};
 use sourcedock_core::graph::Graph;
 use sourcedock_core::ssh;
 use tauri::ipc::Channel;
@@ -163,6 +165,98 @@ async fn push(
 }
 
 #[tauri::command]
+async fn list_branches(state: State<'_, AppState>, repo: PathBuf) -> Result<Vec<Branch>, String> {
+    let git = state.git();
+    blocking(move || git.branches(&repo)).await?
+}
+
+#[tauri::command]
+async fn compare_branch(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    other: String,
+) -> Result<Comparison, String> {
+    let git = state.git();
+    blocking(move || git.compare(&repo, &other)).await?
+}
+
+#[tauri::command]
+async fn switch_branch(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    branch: String,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.switch_branch(&repo, &branch)).await
+}
+
+#[tauri::command]
+async fn create_branch(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    current: Option<String>,
+    name: String,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.create_branch(&repo, current.as_deref(), &name)).await
+}
+
+#[tauri::command]
+async fn merge(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    branch: String,
+    other: String,
+    always_commit: bool,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.merge(&repo, &branch, &other, always_commit)).await
+}
+
+#[tauri::command]
+async fn rebase(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    branch: String,
+    onto: String,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.rebase(&repo, &branch, &onto)).await
+}
+
+#[tauri::command]
+async fn resume(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    operation: Operation,
+    how: Resume,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.resume(&repo, &operation, how)).await
+}
+
+#[tauri::command]
+async fn edited_conflicts(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let git = state.git();
+    blocking(move || git.edited(&repo, &paths)).await
+}
+
+#[tauri::command]
+async fn resolve(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    paths: Vec<String>,
+    side: Option<Side>,
+) -> Result<(), String> {
+    let git = state.git();
+    blocking(move || git.resolve(&repo, &paths, side)).await?
+}
+
+#[tauri::command]
 async fn set_key(
     state: State<'_, AppState>,
     repo: PathBuf,
@@ -221,6 +315,15 @@ fn main() {
             fetch,
             pull,
             push,
+            list_branches,
+            compare_branch,
+            switch_branch,
+            create_branch,
+            merge,
+            rebase,
+            resume,
+            edited_conflicts,
+            resolve,
             set_key,
             clone_repo,
         ])

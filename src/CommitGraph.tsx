@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { Commit, CommitRef, Graph, RepoStatus } from "./api";
-import { dateTime } from "./util";
+import type { BranchAction } from "./dialogs/BranchDialog";
+import { dateTime, localName } from "./util";
 
 /** How many commits are read at first, and how many more each time the user asks. */
 export const GRAPH_STEP = 1000;
@@ -30,9 +31,14 @@ interface Props {
   visible: boolean;
   /** Reads the graph, with `more` commits than before. Must not change between renderings. */
   onRead: (path: string, more?: number) => void;
+  /** Whether something can be done with another branch now. */
+  can: (action: BranchAction) => boolean;
+  /** Called when the user chooses that for a branch, with its full name. */
+  onBranch: (action: BranchAction, other: string) => void;
 }
 
-export function CommitGraph({ path, graph, error, status, visible, onRead }: Props) {
+export function CommitGraph(props: Props) {
+  const { path, graph, error, status, visible, onRead } = props;
   useEffect(() => {
     if (visible) onRead(path);
   }, [path, status, visible, onRead]);
@@ -40,21 +46,38 @@ export function CommitGraph({ path, graph, error, status, visible, onRead }: Pro
   if (error) return <pre className="log bad">{error}</pre>;
   if (!graph) return <p className="muted">讀取線圖中</p>;
   if (graph.commits.length === 0) return <p className="muted">還沒有任何 commit。</p>;
-  return <Drawing graph={graph} onMore={() => onRead(path, GRAPH_STEP)} />;
+  return (
+    <Drawing
+      graph={graph}
+      branch={status.branch}
+      onMore={() => onRead(path, GRAPH_STEP)}
+      can={props.can}
+      onBranch={props.onBranch}
+    />
+  );
 }
 
-interface DrawingProps {
+interface DrawingProps extends Pick<Props, "can" | "onBranch"> {
   graph: Graph;
+  /** The current branch. */
+  branch: string | null;
   onMore: () => void;
 }
 
-function Drawing({ graph, onMore }: DrawingProps) {
+/** A label that the user has clicked, and where it is. */
+interface Clicked {
+  label: CommitRef;
+  place: DOMRect;
+}
+
+function Drawing({ graph, branch, onMore, can, onBranch }: DrawingProps) {
   const { commits, columns } = graph;
   const scroller = useRef<HTMLDivElement>(null);
   /** Only the rows around the visible ones are drawn, because there can be thousands. */
   const [top, setTop] = useState(0);
   /** How many commits there were when the user asked for more. */
   const [asked, setAsked] = useState(0);
+  const [clicked, setClicked] = useState<Clicked | null>(null);
   const first = Math.max(0, top - SPARE);
   const last = Math.min(commits.length, top + Math.ceil(screen.height / ROW) + SPARE);
 
@@ -74,12 +97,15 @@ function Drawing({ graph, onMore }: DrawingProps) {
       // Lets the keyboard scroll it.
       tabIndex={0}
       aria-label="線圖"
-      onScroll={() => setTop(Math.floor(scroller.current!.scrollTop / ROW))}
+      onScroll={() => {
+        setTop(Math.floor(scroller.current!.scrollTop / ROW));
+        setClicked(null);
+      }}
     >
       <div className="rows" style={{ height: commits.length * ROW }}>
         <ul style={{ top: first * ROW }}>
           {commits.slice(first, last).map((commit) => (
-            <Row key={commit.id} commit={commit} indent={width} />
+            <Row key={commit.id} commit={commit} indent={width} onLabel={setClicked} />
           ))}
         </ul>
         <svg width={width} height={commits.length * ROW} aria-hidden="true">
@@ -107,23 +133,96 @@ function Drawing({ graph, onMore }: DrawingProps) {
           {asked === commits.length ? "讀取中" : "載入更早的 commit"}
         </button>
       )}
+      {clicked && (
+        <BranchMenu
+          key={`${clicked.label.kind} ${clicked.label.name}`}
+          {...clicked}
+          branch={branch}
+          can={can}
+          onChoose={onBranch}
+          // The user may have clicked another label, which closes this menu and opens a new one.
+          onClose={() => setClicked((now) => (now === clicked ? null : now))}
+        />
+      )}
     </div>
   );
 }
 
-function Row({ commit, indent }: { commit: Commit; indent: number }) {
+interface MenuProps extends Clicked {
+  branch: string | null;
+  can: Props["can"];
+  onChoose: Props["onBranch"];
+  onClose: () => void;
+}
+
+/** What can be done with the branch of a label. */
+function BranchMenu({ label, place, branch, can, onChoose, onClose }: MenuProps) {
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = menu.current!;
+    element.showPopover();
+    // Below the label, as far as there is room.
+    const { width, height } = element.getBoundingClientRect();
+    element.style.left = `${Math.min(place.left, innerWidth - width - 8)}px`;
+    element.style.top = `${Math.min(place.bottom + 2, innerHeight - height - 8)}px`;
+    element.querySelector<HTMLButtonElement>("button:enabled")?.focus();
+    return () => element.hidePopover();
+    // Not again for a second click on the label, which closes the menu.
+  }, []);
+  const { name } = label;
+  const isRemote = label.kind === "remote";
+  const item = (action: BranchAction, text: string, possible = true) => (
+    <button
+      disabled={!possible || !can(action)}
+      onClick={() => {
+        onClose();
+        onChoose(action, `refs/${isRemote ? "remotes" : "heads"}/${name}`);
+      }}
+    >
+      {text}
+    </button>
+  );
+  return (
+    <div
+      ref={menu}
+      className="menu"
+      popover="auto"
+      aria-label={name}
+      onToggle={(e) => e.newState === "closed" && onClose()}
+    >
+      {item("switch", `切換到「${name}」`, (isRemote ? localName(name) : name) !== branch)}
+      {item("merge", `把「${name}」merge 進目前的分支`)}
+      {item("rebase", `把目前的分支 rebase 到「${name}」`)}
+    </div>
+  );
+}
+
+interface RowProps {
+  commit: Commit;
+  indent: number;
+  onLabel: (clicked: Clicked) => void;
+}
+
+function Row({ commit, indent, onLabel }: RowProps) {
   return (
     <li className={isCurrent(commit) ? "current" : ""} style={{ paddingLeft: indent }}>
       <span className="subject" title={commit.subject}>
-        {commit.refs.map((ref) => (
-          <span
-            key={`${ref.kind} ${ref.name}`}
-            className={`ref ref-${ref.kind} ${ref.current ? "current" : ""}`}
-            title={`${ref.current ? "目前的" : ""}${REF_KINDS[ref.kind]} ${ref.name}`}
-          >
-            {ref.name}
-          </span>
-        ))}
+        {commit.refs.map((ref) => {
+          const key = `${ref.kind} ${ref.name}`;
+          const label = {
+            className: `ref ref-${ref.kind} ${ref.current ? "current" : ""}`,
+            title: `${ref.current ? "目前的" : ""}${REF_KINDS[ref.kind]} ${ref.name}`,
+            children: ref.name,
+          };
+          const isOther = (ref.kind === "branch" || ref.kind === "remote") && !ref.current;
+          if (!isOther) return <span key={key} {...label} />;
+          label.title += "，按一下可以切換、merge 或 rebase";
+          const open = (e: MouseEvent) => {
+            e.preventDefault();
+            onLabel({ label: ref, place: e.currentTarget.getBoundingClientRect() });
+          };
+          return <button key={key} {...label} onClick={open} onContextMenu={open} />;
+        })}
         {commit.subject}
       </span>
       <span className="author" title={commit.author}>

@@ -96,7 +96,7 @@ button.link:hover:enabled {
   text-decoration: underline;
 }
 
-input:not([type="checkbox"]),
+input:not([type="checkbox"], [type="radio"]),
 select,
 textarea {
   width: 100%;
@@ -172,6 +172,10 @@ main {
 
 .bad {
   color: var(--bad);
+}
+
+.warn {
+  color: var(--warn);
 }
 
 .running {
@@ -462,7 +466,8 @@ dialog > header {
 .graph .subject {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
+  /* With "hidden", the text would scroll away when a label gets the focus. */
+  overflow: clip;
   text-overflow: ellipsis;
 }
 
@@ -561,6 +566,36 @@ dialog > header {
   vertical-align: middle;
 }
 
+button.ref {
+  background: none;
+}
+
+button.ref:hover {
+  text-decoration: underline;
+}
+
+.menu {
+  position: fixed;
+  max-width: 420px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: inherit;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.25);
+}
+
+.menu button {
+  display: block;
+  width: 100%;
+  padding: 5px 10px;
+  overflow: hidden;
+  border: 0;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+
 .ref-branch,
 .ref-head {
   border-color: var(--accent);
@@ -615,6 +650,16 @@ dd {
   overflow-wrap: anywhere;
 }
 
+.stopped {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--warn);
+  background: var(--bg);
+}
+
 .log {
   max-height: 200px;
   flex-shrink: 0;
@@ -655,6 +700,24 @@ section h3 button {
   padding: 1px 9px;
   font-size: 12px;
   font-weight: 400;
+}
+
+.files .buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.conflicts .files li {
+  flex-wrap: wrap;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+
+.conflicts .files .buttons {
+  /* Below the name of the file, as wide as the list. */
+  flex-basis: 100%;
+  padding-left: 24px;
 }
 
 .letter {
@@ -720,6 +783,11 @@ dialog footer {
   justify-content: flex-end;
 }
 
+dialog code {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -744,11 +812,35 @@ dialog footer {
   overflow: auto;
 }
 
-.choices label {
+.choices label,
+.option {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 3px 0;
+}
+
+.branches {
+  min-height: 90px;
+}
+
+.branches h3 {
+  margin-top: 8px;
+}
+
+.branches h3 .muted {
+  font-weight: 400;
+}
+
+.branches .name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.branches time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .keys li {

@@ -229,7 +229,8 @@ function RepoRow({ entry, state, keys, isCurrent, compact, onSelect, onCheck }: 
   const key = status && keyName(status, keys);
   const branch = status && (
     <>
-      {status.branch ?? <span className="muted">未在分支上</span>}
+      {status.branch ?? status.operation?.branch ?? <span className="muted">未在分支上</span>}
+      {status.operation && <span className="warn"> {status.operation.kind} 還沒完成</span>}
       <Distance ahead={status.ahead} behind={status.behind} />
     </>
   );

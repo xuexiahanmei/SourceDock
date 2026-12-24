@@ -57,6 +57,56 @@ export interface RepoStatus {
   sshCommand: string | null;
   /** The key, if `sshCommand` cannot use any other. */
   keyPath: string | null;
+  operation: Operation | null;
+}
+
+/** A merge or rebase that has stopped before its end, usually because of conflicts. */
+export interface Operation {
+  kind: "merge" | "rebase";
+  /** The branch that is being rebased. None is checked out until that has ended. */
+  branch: string | null;
+  /** The first line of the merge message, or of the commit that the rebase has reached. */
+  subject: string | null;
+  /** The number of that commit, and how many the rebase has to apply. Missing before the first. */
+  progress: [number, number] | null;
+  /** Whether uncommitted changes have been put aside. They come back at the end. */
+  stashed: boolean;
+  /**
+   * Whether it waits for the user. Otherwise git has failed on the way or is still at work, or the
+   * user is editing the steps of a rebase in a terminal. All that can be done here is to give up.
+   */
+  canContinue: boolean;
+  /** Whether the rebase waits at a commit that it could leave out. */
+  canSkip: boolean;
+}
+
+/** One of the two versions of a file with a conflict. A rebase swaps them. */
+export type Side = "ours" | "theirs";
+
+export interface Branch {
+  /** Such as `refs/heads/main` or `refs/remotes/origin/main`. */
+  fullName: string;
+  /** Such as `main` or `origin/main`. */
+  name: string;
+  remote: boolean;
+  /** When its newest commit was made, in seconds since 1970. */
+  time: number;
+  /** The first line of that commit's message. */
+  subject: string;
+}
+
+/** The commits that the current branch and another one do not have in common. */
+export interface Comparison {
+  /** How many only the other branch has. */
+  theirs: number;
+  /** How many only the current branch has. */
+  ours: number;
+  /** How many of `ours` are on a server already. */
+  pushed: number;
+  /** How many of `ours` are merges. A rebase normally leaves them out. */
+  merges: number;
+  /** How many of `ours` make a change that the other branch has as well. A rebase skips them. */
+  applied: number;
 }
 
 export interface CommitRef {
@@ -132,6 +182,30 @@ export const api = {
   /** Pushes to the branch of the same name, which is created if necessary. */
   push: (repo: string, remote: string, branch: string, setUpstream: boolean) =>
     invoke<OpResult>("push", { repo, remote, branch, setUpstream }),
+  branches: (repo: string) => invoke<Branch[]>("list_branches", { repo }),
+  // `branch` is the short name of the current branch, which has to be checked out. Other branches
+  // are given by their full names.
+  compareBranch: (repo: string, other: string) =>
+    invoke<Comparison>("compare_branch", { repo, other }),
+  /** For a branch of a remote, creates the local branch that follows it. */
+  switchBranch: (repo: string, branch: string) =>
+    invoke<OpResult>("switch_branch", { repo, branch }),
+  createBranch: (repo: string, current: string | null, name: string) =>
+    invoke<OpResult>("create_branch", { repo, current, name }),
+  merge: (repo: string, branch: string, other: string, alwaysCommit: boolean) =>
+    invoke<OpResult>("merge", { repo, branch, other, alwaysCommit }),
+  rebase: (repo: string, branch: string, onto: string) =>
+    invoke<OpResult>("rebase", { repo, branch, onto }),
+  /** Goes on with a merge or rebase that has stopped, or ends it. Fails if that is no longer as
+   * in `operation`, which is what the user has seen. */
+  resume: (repo: string, operation: Operation, how: "continue" | "skip" | "abort") =>
+    invoke<OpResult>("resume", { repo, operation, how }),
+  /** Those of the files that the user has changed since git has left the conflicts in them. */
+  editedConflicts: (repo: string, paths: string[]) =>
+    invoke<string[]>("edited_conflicts", { repo, paths }),
+  /** Marks conflicts as resolved, with the files as they are or with the version of one side. */
+  resolve: (repo: string, paths: string[], side: Side | null) =>
+    invoke<void>("resolve", { repo, paths, side }),
   /** Resolves to a warning when the key will not be used as expected. */
   setKey: (repo: string, key: string | null) =>
     invoke<string | null>("set_key", { repo, key }),

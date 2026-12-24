@@ -38,8 +38,9 @@ export type SyncState = { kind: SyncKind } & (
 );
 
 export interface RepoState {
+  /** What was read last. It stays when it could not be read again. */
   status?: RepoStatus;
-  /** Why the status could not be read. */
+  /** Why the status could not be read the last time. */
   error?: string;
   /** What was read last. It is shown at once while a newer one is being read. */
   graph?: Graph;
@@ -48,11 +49,14 @@ export interface RepoState {
   sync?: SyncState;
   /** An operation from the detail panel is running. */
   busy?: boolean;
-  /** What that operation reported. */
-  log?: { title: string; ok: boolean; output: string };
+  /** What that operation reported. A merge or rebase that waits for the user has `stopped`. */
+  log?: { title: string; ok: boolean; stopped?: boolean; output: string };
   /** The commit message the user is writing. */
   draft?: string;
 }
+
+/** Runs an operation of the open repository and shows what it reports. */
+export type Run = (title: string, run: () => Promise<OpResult | void>) => void;
 
 /** Whether something is changing the repository, or is about to. */
 const isBusy = ({ busy, sync }: RepoState = {}) =>
@@ -109,7 +113,7 @@ function Workspace(initial: LoadedConfig) {
       try {
         changes = { status: await api.repoStatus(path, withFiles), error: undefined };
       } catch (e) {
-        changes = { status: undefined, error: String(e) };
+        changes = { error: String(e) };
       }
       // A slow, older answer must not replace a newer one.
       if (refreshIds.current[path] === id) patch(path, changes);
@@ -241,6 +245,7 @@ function Workspace(initial: LoadedConfig) {
     if (isBusy(latest.current.repos[path])) {
       return { title, ...failure("這個 repo 正在執行其他操作，所以沒有變更。請稍後再試一次。") };
     }
+    const before = JSON.stringify(latest.current.repos[path]?.status?.operation);
     patch(path, { busy: true, log: undefined });
     let log: RepoState["log"];
     try {
@@ -249,7 +254,9 @@ function Workspace(initial: LoadedConfig) {
     } catch (e) {
       log = { title, ...failure(e) };
     }
-    await refresh(path);
+    const operation = (await refresh(path))?.operation;
+    const isWaiting = operation?.canContinue && JSON.stringify(operation) !== before;
+    if (log && !log.ok) log.stopped = isWaiting;
     patch(path, { busy: false, log });
     return log;
   }
@@ -348,6 +355,7 @@ function Workspace(initial: LoadedConfig) {
             }
             onStage={(files) => act(current, "暫存", () => api.stage(current, files))}
             onUnstage={(paths) => act(current, "取消暫存", () => api.unstage(current, paths))}
+            onRun={(title, run) => act(current, title, run)}
             onDraft={(draft) => patch(current, { draft })}
             onCommit={(message) => commit(current, branch, message)}
             onSetKey={(key) => setKey(current, key)}

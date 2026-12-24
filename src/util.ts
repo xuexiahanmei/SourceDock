@@ -16,6 +16,18 @@ export function parentDir(path: string) {
   return path.replace(/[\\/][^\\/]*[\\/]?$/, "");
 }
 
+/** `feature/login` for `origin/feature/login`. */
+export function localName(remoteBranch: string) {
+  return remoteBranch.slice(remoteBranch.indexOf("/") + 1);
+}
+
+/** Whether git accepts the name for a new branch. On Windows, it also has to be a file name. */
+export function isBranchName(name: string) {
+  const forbidden =
+    /^-|^HEAD$|^@$|@\{|\.\.|[\x00-\x20\x7f~^:?*[\\"<>|]|(^|\/)(\.|\/|$)|\.(lock)?(\/|$)/;
+  return !forbidden.test(name);
+}
+
 export function samePath(a: string, b: string) {
   return a.toLowerCase() === b.toLowerCase();
 }

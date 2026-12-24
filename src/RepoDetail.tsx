@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FileChange, KeyEntry, RepoStatus } from "./api";
-import type { RepoState } from "./App";
+import type { RepoState, Run } from "./App";
 import { CommitGraph } from "./CommitGraph";
+import { Conflicts, StoppedOperation } from "./Conflicts";
+import { ACTIONS, BranchDialog, type BranchAction } from "./dialogs/BranchDialog";
+import { FileList, isNestedRepo } from "./FileList";
 import { baseName, keyName, samePath, SYNC, type SyncKind } from "./util";
 
 interface Props {
@@ -14,6 +17,7 @@ interface Props {
   onPush: (remote: string, branch: string, setUpstream: boolean) => void;
   onStage: (files: FileChange[]) => void;
   onUnstage: (paths: string[]) => void;
+  onRun: Run;
   /** Called while the user writes a commit message. */
   onDraft: (message: string) => void;
   onCommit: (message: string) => void;
@@ -26,6 +30,8 @@ export function RepoDetail(props: Props) {
   const { path, state, keys, disabled } = props;
   const { status, error, log, draft = "" } = state;
   const [tab, setTab] = useState<"graph" | "changes">("graph");
+  /** What the user is about to do with another branch, and its full name if it is known. */
+  const [branchDialog, setBranchDialog] = useState<{ action: BranchAction; other?: string }>();
 
   const files = status?.files ?? [];
   const staged = files.filter((file) => file.staged && !file.conflicted);
@@ -34,12 +40,25 @@ export function RepoDetail(props: Props) {
   const stageable = unstaged.filter((file) => !isNestedRepo(file));
 
   // A push goes to the branch of the same name, even if the upstream is another one.
-  const { remote, branch, upstream }: Partial<RepoStatus> = status ?? {};
+  const { remote, branch, upstream, operation }: Partial<RepoStatus> = status ?? {};
   const target = remote && branch && `${remote}/${branch}`;
   const isNew = target !== upstream;
   const push = () => remote && branch && props.onPush(remote, branch, isNew);
   const canCommit = !disabled && staged.length > 0 && conflicted.length === 0 && !!draft.trim();
   const commit = () => canCommit && props.onCommit(draft);
+
+  // Conflicts are resolved among the changes. What has come of it can be seen in the graph.
+  const isStopped = !!operation;
+  useEffect(() => setTab(isStopped ? "changes" : "graph"), [isStopped]);
+  const logBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // The button may be far down in a long list of files.
+    if (log && !log.ok) logBox.current?.scrollIntoView({ block: "nearest" });
+  }, [log]);
+
+  /** A new branch needs no commit to start from, but there is nothing to merge before the first. */
+  const can = (action: BranchAction) =>
+    !disabled && !isStopped && (action === "switch" || !!(branch && status?.head));
 
   return (
     <aside className="detail" aria-label={baseName(path)}>
@@ -53,13 +72,18 @@ export function RepoDetail(props: Props) {
         </button>
       </header>
 
-      {error && <pre className="log bad">{error}</pre>}
+      {error && (
+        <pre className="log bad">
+          {status && "讀不到最新的狀態，下面是上次讀到的。\n"}
+          {error}
+        </pre>
+      )}
       {status && (
         <>
           <dl>
             <dt>分支</dt>
             <dd>
-              {status.branch ?? "未在分支上"}
+              {branch ?? operation?.branch ?? "未在分支上"}
               {status.upstream && <span className="muted"> → {status.upstream}</span>}
             </dd>
             <dt>遠端</dt>
@@ -79,6 +103,16 @@ export function RepoDetail(props: Props) {
             </dd>
           </dl>
 
+          {operation && (
+            <StoppedOperation
+              path={path}
+              operation={operation}
+              conflicts={conflicted.length}
+              disabled={disabled}
+              onRun={props.onRun}
+            />
+          )}
+
           <div className="actions">
             <button
               title={SYNC.fetch.hint}
@@ -90,7 +124,7 @@ export function RepoDetail(props: Props) {
             <button
               title={SYNC.pull.hint}
               onClick={() => props.onSync("pull")}
-              disabled={disabled || !upstream}
+              disabled={disabled || !upstream || isStopped}
             >
               {SYNC.pull.name}
               {status.behind > 0 && ` ${status.behind}`}
@@ -99,13 +133,23 @@ export function RepoDetail(props: Props) {
               {target && isNew ? `推送並建立 ${target}` : "推送"}
               {status.ahead > 0 && ` ${status.ahead}`}
             </button>
+            {(["switch", "merge", "rebase"] as const).map((action) => (
+              <button
+                key={action}
+                title={ACTIONS[action].hint}
+                disabled={!can(action)}
+                onClick={() => setBranchDialog({ action })}
+              >
+                {ACTIONS[action].name}
+              </button>
+            ))}
           </div>
 
           {log && (
-            <div className="log" role="status">
-              <strong className={log.ok ? "" : "bad"}>
+            <div className="log" role="status" ref={logBox}>
+              <strong className={log.ok ? "" : log.stopped ? "warn" : "bad"}>
                 {log.title}
-                {log.ok ? "" : "失敗"}
+                {log.ok ? "" : log.stopped ? "：還沒完成" : "：失敗"}
               </strong>
               {log.output && <pre>{log.output}</pre>}
             </div>
@@ -129,15 +173,19 @@ export function RepoDetail(props: Props) {
               status={status}
               visible={tab === "graph"}
               onRead={props.onReadGraph}
+              can={can}
+              onBranch={(action, other) => setBranchDialog({ action, other })}
             />
           </div>
           <div className="panel" role="tabpanel" aria-label="變更" hidden={tab !== "changes"}>
             {conflicted.length > 0 && (
-              <section>
-                <h3>衝突 {conflicted.length}</h3>
-                <p className="muted">SourceDock 還不能處理衝突，請先用其他工具解決。</p>
-                <FileList files={conflicted} letter={() => "U"} />
-              </section>
+              <Conflicts
+                path={path}
+                files={conflicted}
+                kind={operation?.kind}
+                disabled={disabled}
+                onRun={props.onRun}
+              />
             )}
             {!status.files && <p className="muted">讀取檔案清單中</p>}
             <section hidden={!status.files}>
@@ -156,9 +204,10 @@ export function RepoDetail(props: Props) {
               <FileList
                 files={staged}
                 letter={(file) => file.staged}
-                action="取消暫存"
+                actions={(file) => [
+                  { name: "取消暫存", run: () => props.onUnstage(bothPaths(file)) },
+                ]}
                 disabled={disabled}
-                onAction={(file) => props.onUnstage(bothPaths(file))}
               />
             </section>
             <section hidden={!status.files}>
@@ -173,13 +222,13 @@ export function RepoDetail(props: Props) {
               <FileList
                 files={unstaged}
                 letter={(file) => file.unstaged}
-                action="暫存"
+                actions={(file) => [{ name: "暫存", run: () => props.onStage([file]) }]}
                 disabled={disabled}
-                onAction={(file) => props.onStage([file])}
               />
             </section>
 
-            <div className="commit">
+            {/* In a rebase, this would add a commit of its own between the others. */}
+            <div className="commit" hidden={operation?.kind === "rebase"}>
               <textarea
                 aria-label="提交訊息"
                 placeholder="提交訊息"
@@ -195,6 +244,17 @@ export function RepoDetail(props: Props) {
               </button>
             </div>
           </div>
+
+          {branchDialog && (
+            <BranchDialog
+              path={path}
+              status={status}
+              action={branchDialog.action}
+              initial={branchDialog.other}
+              onRun={props.onRun}
+              onClose={() => setBranchDialog(undefined)}
+            />
+          )}
         </>
       )}
     </aside>
@@ -203,66 +263,6 @@ export function RepoDetail(props: Props) {
 
 const bothPaths = (file: FileChange) =>
   file.origPath && file.staged === "R" ? [file.path, file.origPath] : [file.path];
-
-/** Staging it would only record its commit id, without any of its files. */
-const isNestedRepo = (file: FileChange) => file.unstaged === "?" && file.path.endsWith("/");
-
-const LETTERS: Record<string, string> = {
-  M: "修改",
-  A: "新增",
-  D: "刪除",
-  R: "改名",
-  C: "複製",
-  T: "類型改變",
-  U: "衝突",
-  "?": "新檔案",
-};
-
-/** Longer lists are cut off, because showing every row would make the window slow. */
-const MAX_ROWS = 500;
-
-interface FileListProps {
-  files: FileChange[];
-  letter: (file: FileChange) => string | null;
-  action?: string;
-  disabled?: boolean;
-  onAction?: (file: FileChange) => void;
-}
-
-function FileList({ files, letter, action, disabled, onAction }: FileListProps) {
-  return (
-    <ul className="files">
-      {files.slice(0, MAX_ROWS).map((file) => {
-        const kind = letter(file) ?? "";
-        const moved = file.origPath && (kind === "R" || kind === "C");
-        const name = moved ? `${file.origPath} → ${file.path}` : file.path;
-        return (
-          <li key={file.path}>
-            <span className={`letter letter-${kind === "?" ? "new" : kind}`} title={LETTERS[kind]}>
-              {kind}
-            </span>
-            <span className="file" title={name}>
-              {name}
-            </span>
-            {action && isNestedRepo(file) && <span className="muted">另一個 repo</span>}
-            {action && !isNestedRepo(file) && (
-              <button
-                disabled={disabled}
-                aria-label={`${action} ${file.path}`}
-                onClick={() => onAction?.(file)}
-              >
-                {action}
-              </button>
-            )}
-          </li>
-        );
-      })}
-      {files.length > MAX_ROWS && (
-        <li className="muted">還有 {files.length - MAX_ROWS} 個檔案沒有列出</li>
-      )}
-    </ul>
-  );
-}
 
 interface KeySelectProps {
   keys: KeyEntry[];

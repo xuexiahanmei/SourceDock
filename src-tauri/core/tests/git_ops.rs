@@ -1,99 +1,17 @@
 //! Runs the operations with the real `git` on throwaway repositories.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{
+    SETTINGS, Server, assert_fails, assert_works, commit_file, git, head, strings, write,
+};
 use sourcedock_core::git::Git;
-use tempfile::TempDir;
-
-/// Runs git directly, to prepare a repository or to check the outcome.
-fn git(dir: &Path, args: &[&str]) -> String {
-    let mut cmd = Command::new("git");
-    // Set when the tests run inside a git hook.
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-        cmd.env_remove(name);
-    }
-    let out = cmd.arg("-C").arg(dir).args(args).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "git {args:?}: {stderr}");
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-fn write(repo: &Path, name: &str, content: &str) {
-    let file = repo.join(name);
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(file, content).unwrap();
-}
-
-fn commit_file(repo: &Path, name: &str, content: &str) {
-    write(repo, name, content);
-    git(repo, &["add", "--all"]);
-    git(repo, &["commit", "--quiet", "-m", name]);
-}
-
-fn head(repo: &Path) -> String {
-    git(repo, &["rev-parse", "HEAD"])
-}
-
-/// Settings that make a repository independent of whoever runs the tests.
-const SETTINGS: [&str; 10] = [
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@example.com",
-    "-c",
-    "commit.gpgsign=false",
-    "-c",
-    "core.autocrlf=false",
-    "-c",
-    "maintenance.auto=false",
-];
-
-fn strings(values: &[&str]) -> Vec<String> {
-    values.iter().map(|v| v.to_string()).collect()
-}
-
-/// A bare "server" repository with one commit on `main`, and clones of it.
-struct Server {
-    dir: TempDir,
-}
-
-impl Server {
-    fn new() -> Self {
-        let server = Server {
-            dir: tempfile::tempdir().unwrap(),
-        };
-        git(
-            server.dir.path(),
-            &["init", "--quiet", "--bare", "-b", "main", "server.git"],
-        );
-        let first = server.clone("first");
-        commit_file(&first, "readme.txt", "one\n");
-        git(&first, &["push", "--quiet", "origin", "HEAD:main"]);
-        server
-    }
-
-    fn path(&self) -> PathBuf {
-        self.dir.path().join("server.git")
-    }
-
-    fn clone(&self, name: &str) -> PathBuf {
-        // `clone -c` stores the settings in the new repository.
-        let args = [&["clone", "--quiet"], &SETTINGS[..], &["server.git", name]].concat();
-        git(self.dir.path(), &args);
-        self.dir.path().join(name)
-    }
-
-    /// Adds a commit to `main` on the server. Only for tests in which nobody else pushes.
-    fn publish(&self, file: &str, content: &str) {
-        let first = self.dir.path().join("first");
-        commit_file(&first, file, content);
-        git(&first, &["push", "--quiet", "origin", "HEAD:main"]);
-    }
-}
 
 #[test]
 fn status_shows_branch_remote_and_files() {
@@ -723,12 +641,11 @@ fn pull_refuses_when_both_sides_have_commits() {
 }
 
 /// Pulls a change to a file that also has local, uncommitted content.
-fn assert_pull_keeps(repo: &Path, file: &str) {
+fn assert_pull_keeps(repo: &Path, file: &str, advice: &str) {
     write(repo, file, "mine, not committed\n");
     let before = head(repo);
     let result = Git::new("").pull(repo).result;
-    assert!(!result.ok);
-    assert!(result.output.contains(file), "{}", result.output);
+    assert_fails(&result, &[file, advice]);
     assert_eq!(head(repo), before);
     let content = fs::read_to_string(repo.join(file)).unwrap();
     assert_eq!(content, "mine, not committed\n");
@@ -745,7 +662,7 @@ fn pull_never_overwrites_uncommitted_work() {
         &["config", "branch.main.mergeOptions", "--autostash"],
     );
     server.publish("readme.txt", "theirs\n");
-    assert_pull_keeps(&repo, "readme.txt");
+    assert_pull_keeps(&repo, "readme.txt", "有還沒提交的修改");
 }
 
 #[test]
@@ -757,7 +674,38 @@ fn pull_never_overwrites_ignored_files() {
     write(&first, "local.properties", "theirs\n");
     git(&first, &["add", "--force", "local.properties"]);
     server.publish("other.txt", "x");
-    assert_pull_keeps(&repo, "local.properties");
+    assert_pull_keeps(&repo, "local.properties", "沒有受 git 管理");
+}
+
+#[test]
+fn pull_has_to_wait_until_conflicts_are_resolved() {
+    let server = Server::new();
+    let repo = server.clone("work");
+    commit_file(&repo, "readme.txt", "ours\n");
+    server.publish("readme.txt", "theirs\n");
+    let app = Git::new("");
+    assert_works(&app.fetch(&repo));
+    assert!(
+        !app.merge(&repo, "main", "refs/remotes/origin/main", false)
+            .ok
+    );
+    assert_fails(&app.pull(&repo).result, &["還沒解決的衝突"]);
+}
+
+/// While a program has the file open, git can neither replace nor delete it.
+#[cfg(windows)]
+#[test]
+fn pull_explains_that_a_file_is_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_AND_WRITE: u32 = 3;
+    let server = Server::new();
+    let repo = server.clone("work");
+    server.publish("readme.txt", "theirs\n");
+    let mut options = fs::OpenOptions::new();
+    let options = options.read(true).share_mode(READ_AND_WRITE);
+    let _open = options.open(repo.join("readme.txt")).unwrap();
+    let result = Git::new("").pull(&repo).result;
+    assert_fails(&result, &["readme.txt", "其他程式正在使用"]);
 }
 
 #[test]
@@ -799,6 +747,36 @@ fn push_updates_the_server_and_can_create_the_branch() {
     assert!(result.ok, "{}", result.output);
     let status = app.status(&repo, false).unwrap();
     assert_eq!(status.upstream.as_deref(), Some("origin/功能/新增"));
+}
+
+#[test]
+fn a_rejected_push_says_how_to_go_on() {
+    let server = Server::new();
+    let repo = server.clone("work");
+    commit_file(&repo, "ours.txt", "x");
+    server.publish("theirs.txt", "x");
+    let result = Git::new("").push(&repo, "origin", "main", false);
+    assert!(
+        !result.ok && result.output.contains("請先 Pull"),
+        "{}",
+        result.output
+    );
+}
+
+/// Git calls that `[rejected]`, as it does for a push.
+#[test]
+fn a_tag_that_has_moved_on_the_server_gives_no_advice_about_pushing() {
+    let server = Server::new();
+    let first = server.dir.path().join("first");
+    let tag = ["push", "--quiet", "--force", "origin", "HEAD:refs/tags/v1"];
+    git(&first, &tag);
+    let repo = server.clone("work");
+    git(&repo, &["config", "remote.origin.tagOpt", "--tags"]);
+    server.publish("new.txt", "x");
+    git(&first, &tag);
+    let result = Git::new("").fetch(&repo);
+    assert_fails(&result, &["[rejected]", "v1"]);
+    assert!(!result.output.contains("推送"), "{}", result.output);
 }
 
 #[test]
@@ -920,6 +898,15 @@ fn finds_repositories_from_a_folder() {
     // `server.git` is bare: there is nothing to show or update in it.
     assert_eq!(names(root), ["first", "second"]);
     assert!(app.find_repos(&root.join("missing")).is_err());
+}
+
+/// Some of its messages decide about what happens next.
+#[cfg(windows)]
+#[test]
+fn git_is_told_to_speak_english() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::scripted_git(dir.path(), "--version", "echo %LANGUAGE%\r\nexit /b");
+    assert_eq!(app.version().as_deref(), Ok("en"));
 }
 
 #[test]
