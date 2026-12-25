@@ -117,6 +117,7 @@ function GroupRow({ group, states, compact, onCheck, onCollapse, onRename }: Gro
     states.reduce((total, { status }) => total + (status ? count(status) : 0), 0);
   const changed = sum((status) => status.changed);
   const conflicted = sum((status) => status.conflicted);
+  const stashes = sum((status) => status.stashes);
   const title = (
     <td className="name" colSpan={collapsed ? 1 : compact ? 3 : 5}>
       <div className="title">
@@ -179,7 +180,7 @@ function GroupRow({ group, states, compact, onCheck, onCollapse, onRename }: Gro
             </td>
           )}
           <td>
-            <Changes changed={changed} conflicted={conflicted} />
+            <Changes changed={changed} conflicted={conflicted} stashes={stashes} />
           </td>
           {!compact && <td />}
           <td className="result">
@@ -252,9 +253,7 @@ function RepoRow({ entry, state, keys, isCurrent, compact, onSelect, onCheck }: 
           {compact && <div className="branch">{branch}</div>}
         </td>
         {!compact && <td className="branch">{branch}</td>}
-        <td className="changes">
-          {status && <Changes changed={status.changed} conflicted={status.conflicted} />}
-        </td>
+        <td className="changes">{status && <Changes {...status} />}</td>
         {!compact && <td>{key ?? <span className="muted">{status && "預設"}</span>}</td>}
         <td className="result">
           <SyncResult sync={sync} />
@@ -281,11 +280,18 @@ function Distance({ ahead, behind }: { ahead: number; behind: number }) {
   );
 }
 
-function Changes({ changed, conflicted }: { changed: number; conflicted: number }) {
+type ChangesProps = Pick<RepoStatus, "changed" | "conflicted" | "stashes">;
+
+function Changes({ changed, conflicted, stashes }: ChangesProps) {
   return (
     <>
       {changed > 0 && `${changed} 個檔案`}
       {conflicted > 0 && <div className="bad">{conflicted} 個衝突</div>}
+      {stashes > 0 && (
+        <div className="muted" title="收起來的修改，可以在「Stash」分頁放回來或刪除">
+          {stashes} 個 stash
+        </div>
+      )}
     </>
   );
 }

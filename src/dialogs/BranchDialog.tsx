@@ -203,7 +203,7 @@ export function BranchDialog({ path, status, action, initial, onRun, onClose }: 
         )}
         {isStaged(status) && !!compared?.theirs && !movesForward && (
           <p className="warn">
-            有已暫存的修改，所以 {ACTIONS[action].name} 會被拒絕。請先提交或取消暫存。
+            {`有已暫存的修改，所以 ${ACTIONS[action].name} 會被拒絕。請先提交、取消暫存，或用「Stash」收起來。`}
           </p>
         )}
         {action === "merge" && compared && compared.theirs > 0 && compared.ours === 0 && (

@@ -5,9 +5,13 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use common::*;
-use sourcedock_core::git::{Git, OperationKind, Resume};
+use sourcedock_core::git::{Git, OpResult, OperationKind, Resume};
+#[cfg(windows)]
+use tempfile::TempDir;
 
 /// Adds a file to the current branch, `feature`, that no system can write, because its name is too
 /// long. When git writes the files of this branch, it fails somewhere in the middle. Goes back to
@@ -205,6 +209,41 @@ fn other_repositories_in_the_folder_are_safe() {
     write(&repo, "lib", "mine\n");
     assert_both_refuse(&repo, &["lib"]);
     assert_eq!(content(&repo, "lib"), "mine\n");
+}
+
+/// To write a file, git deletes the folder of a submodule, with all commits in it.
+#[test]
+fn a_file_and_a_submodule_never_replace_each_other() {
+    for_all([false, true], |has_submodule| {
+        let (_dir, repo) = repository();
+        match has_submodule {
+            true => commit_inside(&repo, "lib"),
+            false => write(&repo, "lib", "one\n"),
+        }
+        git(&repo, &["add", "lib"]);
+        git(&repo, &["commit", "--quiet", "-m", "lib"]);
+        // On the other branch, it is the other way round.
+        let other = match has_submodule {
+            true => format!("100644,{},lib", git(&repo, &["rev-parse", ":base.txt"])),
+            false => format!("160000,{},lib", head(&repo)),
+        };
+        git(&repo, &["switch", "--quiet", "--create", "feature"]);
+        git(&repo, &["update-index", "--cacheinfo", &other]);
+        git(&repo, &["commit", "--quiet", "-m", "other"]);
+        // Comes back without writing any files.
+        git(&repo, &["symbolic-ref", "HEAD", MAIN]);
+        git(&repo, &["reset", "--quiet"]);
+        commit_file(&repo, "main.txt", "x");
+        if !has_submodule {
+            write(&repo, "lib", "mine\n");
+        }
+        let inside = |repo: &Path| has_submodule.then(|| head(&repo.join("lib")));
+        let before = (state(&repo), inside(&repo));
+        assert_both_refuse(&repo, &["- lib"]);
+        let result = Git::new("").switch_branch(&repo, FEATURE);
+        assert_fails(&result, &["- lib", "沒有執行"]);
+        assert_eq!((state(&repo), inside(&repo)), before);
+    });
 }
 
 /// What the checks must not take for the user's own files.
@@ -446,7 +485,7 @@ fn uncommitted_work_in_files_with_a_conflict_is_safe() {
     assert_both_refuse(&repo, &[&listed]);
     git(&repo, &["restore", "."]);
     for name in ["merge", "rebase"] {
-        assert_fails(&merge_or_rebase(&repo, name), &["「繼續」"]);
+        assert_stops(&merge_or_rebase(&repo, name), &["「繼續」"]);
         let conflicts = Git::new("").status(&repo, false).unwrap().conflicted;
         assert!(conflicts >= files.len(), "{conflicts}");
         assert_works(&resume(&repo, Resume::Abort));
@@ -652,6 +691,24 @@ fn files_in_use_are_noticed_before_git_starts() {
     assert_eq!(content(&repo, "other.txt"), "mine\n");
 }
 
+/// Git resets all uncommitted changes when a merge fails, and before each rebase. It could not bring
+/// back this one.
+#[cfg(windows)]
+#[test]
+fn files_that_git_cannot_read_again_are_noticed_first() {
+    let (_dir, repo) = repository();
+    branch_with(&repo, "feature", &[("feature.txt", "x")]);
+    commit_file(&repo, "main.txt", "x");
+    let before = head(&repo);
+    make_too_large(&repo, "other.txt");
+    for name in ["merge", "rebase"] {
+        let result = merge_or_rebase(&repo, name);
+        assert_fails(&result, &["4 GB", "沒有執行", "：\n- other.txt\n請"]);
+        assert_eq!((head(&repo), operation(&repo)), (before.clone(), None));
+        assert!(repo.join("other.txt").metadata().unwrap().len() > u32::MAX.into());
+    }
+}
+
 #[test]
 fn a_merge_that_fails_midway_keeps_uncommitted_work() {
     for has_filter in [false, true] {
@@ -697,20 +754,40 @@ fn a_merge_that_fails_midway_keeps_uncommitted_work() {
     }
 }
 
+/// Then a file that git has written can be different at once, because another program changes it.
+#[cfg(windows)]
 #[test]
 fn a_stop_is_not_taken_for_a_failure() {
-    let (_dir, repo) = repository();
-    commit_file(&repo, "crlf.txt", "one\r\n");
-    let files = [("base.txt", "feature\n"), ("crlf.txt", "feature\r\n")];
+    let (dir, repo) = repository();
+    let files = [("base.txt", "feature\n"), ("other.txt", "feature\n")];
     branch_with(&repo, "feature", &files);
     commit_file(&repo, "base.txt", "main\n");
-    // Now git takes the file for changed as soon as it has written it.
-    expect_lf(&repo);
-    let result = merge_or_rebase(&repo, "merge");
-    assert_fails(&result, &["「繼續」"]);
+    let lines = "git %*\r\n\
+                 echo later> \"%~2\\other.txt\"\r\n\
+                 exit /b 1";
+    let app = scripted_git(dir.path(), " merge --", lines);
+    let result = app.merge(&repo, "main", FEATURE, false);
+    assert_stops(&result, &["「繼續」"]);
     assert_eq!(operation(&repo).unwrap().kind, OperationKind::Merge);
+    assert_eq!(content(&repo, "other.txt"), "later\r\n");
+    assert!(!result.output.contains("中途失敗"), "{}", result.output);
+}
+
+/// Git could not write another file, but what it has staged before it stopped is as it should be.
+#[test]
+fn what_a_merge_has_staged_before_it_stopped_is_not_half_done() {
+    let (_dir, repo) = repository();
+    let files = [("a new.txt", "feature\n"), ("base.txt", "feature\n")];
+    branch_with(&repo, "feature", &files);
+    commit_file(&repo, "base.txt", "main\n");
+    let filter = "echo 'error: unable to write' >&2; cat";
+    git(&repo, &["config", "filter.other.smudge", filter]);
+    let attributes = "\"a new.txt\" filter=other\n";
+    write(&repo, ".git/info/attributes", attributes);
+    let result = merge_or_rebase(&repo, "merge");
+    assert_stops(&result, &["error: unable to write", "「繼續」"]);
     let changes = git(&repo, &["status", "--porcelain"]);
-    assert!(changes.contains("MM crlf.txt"), "{changes}");
+    assert_eq!(changes, "A  \"a new.txt\"\nUU base.txt");
     assert!(!result.output.contains("中途失敗"), "{}", result.output);
 }
 
@@ -731,8 +808,11 @@ fn work_that_cannot_be_put_back_after_a_failed_merge_is_in_the_stash() {
                  exit /b 1";
     let app = scripted_git(dir.path(), " merge --", lines);
     let result = app.merge(&repo, "main", FEATURE, false);
-    assert_fails(&result, &["沒有全部留在檔案裡", "git stash pop"]);
+    assert_fails(&result, &["沒有全部留在檔案裡", "再到「Stash」分頁放回來"]);
     assert_eq!(content(&repo, "other.txt"), "later\r\n");
+    let stash = Git::new("").stashes(&repo).unwrap().remove(0);
+    assert_eq!(stash.message, "Merge 失敗前還沒提交的修改");
+    assert_eq!(stash.branch.as_deref(), Some("main"));
     assert_eq!(git(&repo, &["show", "stash@{0}:other.txt"]), "mine");
     assert_eq!(git(&repo, &["show", "stash@{0}:crlf.txt"]), "mine");
 }
@@ -769,6 +849,232 @@ fn a_rebase_that_cannot_start_keeps_uncommitted_work() {
     assert_fails(&result, &["中途失敗", listed]);
     assert_eq!((head(&repo), operation(&repo)), (before, None));
     assert_eq!(content(&repo, "other.txt"), "mine\n");
+    assert_eq!(git(&repo, &["stash", "list"]), "");
+}
+
+/// Another program changes the file with the uncommitted work while git is on its way to the other
+/// branch. What it has written is nowhere else, so nobody must be told to restore or delete it.
+#[test]
+fn what_another_program_writes_during_a_rebase_is_not_half_done() {
+    let folder = "rm other.txt; mkdir other.txt; echo later > other.txt/a.txt";
+    let cases = [
+        ("echo later > other.txt", "other.txt"),
+        (folder, "other.txt/a.txt"),
+    ];
+    for_all(cases, |(other, place)| {
+        let (_dir, repo) = repository();
+        git(&repo, &["switch", "--quiet", "--create", "feature"]);
+        commit_file(&repo, "a new.txt", "feature\n");
+        commit_impossible_file(&repo);
+        commit_file(&repo, "main.txt", "x");
+        write(&repo, "other.txt", "mine\n");
+        let filter = format!("{other}; cat");
+        git(&repo, &["config", "filter.other.smudge", &filter]);
+        let attributes = "\"a new.txt\" filter=other\n";
+        write(&repo, ".git/info/attributes", attributes);
+        let before = head(&repo);
+        let result = merge_or_rebase(&repo, "rebase");
+        let listed = "：\n- a new.txt\n- main.txt\n請先排除";
+        let words = ["沒有放回檔案裡", "再到「Stash」分頁放回來", listed];
+        assert_fails(&result, &words);
+        assert_eq!((head(&repo), operation(&repo)), (before, None));
+        assert_eq!(content(&repo, place), "later\n");
+        assert_eq!(git(&repo, &["show", "stash@{0}:other.txt"]), "mine");
+    });
+}
+
+/// Git notices such a lock only when it wants to move the branch.
+const HEAD_LOCK: &str = ".git/HEAD.lock";
+
+/// As when another git was killed, and has left its lock behind.
+#[test]
+fn a_lock_that_another_git_has_left_is_noticed_first() {
+    let (_dir, repo) = conflicting();
+    write(&repo, "other.txt", "mine\n");
+    let before = state(&repo);
+    let assert_refused = |result: OpResult| {
+        let words = ["其他 git 程式", "沒有執行", "請刪除", "HEAD.lock"];
+        assert_fails(&result, &words);
+    };
+    write(&repo, HEAD_LOCK, "");
+    assert_refused(Git::new("").switch_branch(&repo, FEATURE));
+    assert_refused(merge_or_rebase(&repo, "merge"));
+    assert_refused(merge_or_rebase(&repo, "rebase"));
+    assert_refused(Git::new("").stash(&repo, "", false));
+    assert_eq!(state(&repo), before);
+
+    fs::remove_file(repo.join(HEAD_LOCK)).unwrap();
+    assert_stops(&merge_or_rebase(&repo, "rebase"), &["衝突"]);
+    let stopped = (state(&repo), operation(&repo));
+    write(&repo, HEAD_LOCK, "");
+    assert_refused(resume(&repo, Resume::Skip));
+    assert_refused(resume(&repo, Resume::Abort));
+    assert_eq!((state(&repo), operation(&repo)), stopped);
+    fs::remove_file(repo.join(HEAD_LOCK)).unwrap();
+    assert_works(&resume(&repo, Resume::Abort));
+    assert_eq!(state(&repo), before);
+}
+
+/// A `git` that finds the lock of another one when it wants to move the branch.
+#[cfg(windows)]
+fn git_that_cannot_move_the_branch(dir: &Path, command: &str) -> Git {
+    let lock = "type nul > \"%~2\\.git\\HEAD.lock\"";
+    scripted_git(dir, &format!(" {command} --"), lock)
+}
+
+/// By then, all files are those of the other branch, and staged.
+#[cfg(windows)]
+#[test]
+fn files_that_git_has_changed_before_the_branch_are_named() {
+    let cases = [("switch", true), ("merge", false), ("rebase", true)];
+    for_all(cases, |(name, is_diverged)| {
+        let (dir, repo) = repository();
+        commit_file(&repo, "gone.txt", "one\n");
+        git(&repo, &["switch", "--quiet", "--create", "feature"]);
+        write(&repo, "base.txt", "feature\n");
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        commit_file(&repo, "a new.txt", "feature\n");
+        git(&repo, &["switch", "--quiet", "main"]);
+        let mut files = vec!["a new.txt", "base.txt", "gone.txt"];
+        if is_diverged {
+            commit_file(&repo, "main.txt", "x");
+            files.push("main.txt");
+        }
+        write(&repo, "other.txt", "mine\n");
+        let before = state(&repo);
+        let app = git_that_cannot_move_the_branch(dir.path(), name);
+        let result = match name {
+            "switch" => app.switch_branch(&repo, FEATURE),
+            "merge" => app.merge(&repo, "main", FEATURE, false),
+            _ => app.rebase(&repo, "main", FEATURE),
+        };
+        let listed = format!("- {}\n請先排除", files.join("\n- "));
+        assert_fails(&result, &["中途失敗", "不是你改的", &listed, "HEAD.lock"]);
+        // As the message says.
+        fs::remove_file(repo.join(HEAD_LOCK)).unwrap();
+        let restore = ["restore", "--staged", "--worktree"];
+        assert!(result.output.contains(&restore.join(" ")));
+        git(&repo, &[&restore[..], &files].concat());
+        assert_eq!(state(&repo), before, "{name}");
+    });
+}
+
+/// When a rebase cannot move the branch, git brings the uncommitted changes back nevertheless, into
+/// the files of the other branch. There, a file can have another name.
+#[cfg(windows)]
+#[test]
+fn work_that_a_failed_rebase_has_put_in_other_files_is_in_the_stash() {
+    let lines = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    for_all(["renamed", "both", "conflict"], |case| {
+        let (dir, repo) = repository();
+        write(&repo, "old name.txt", &lines("one", "one"));
+        commit_file(&repo, "both.txt", &lines("one", "one"));
+        branch_with(&repo, "feature", &[("a new.txt", "feature\n")]);
+        git(&repo, &["mv", "old name.txt", "new name.txt"]);
+        commit_file(&repo, "both.txt", &lines("main", "one"));
+        write(&repo, "new name.txt", &lines("one", "mine"));
+        match case {
+            "both" => write(&repo, "both.txt", &lines("main", "mine")),
+            "conflict" => write(&repo, "both.txt", &lines("mine", "one")),
+            _ => {}
+        }
+        let before = state(&repo);
+        let app = git_that_cannot_move_the_branch(dir.path(), "rebase");
+        let result = app.rebase(&repo, "main", FEATURE);
+        let files = ["a new.txt", "both.txt", "new name.txt", "old name.txt"];
+        let listed = format!("- {}\n請先排除", files.join("\n- "));
+        let words = ["中途失敗", "可能有你還沒提交的修改", &listed];
+        assert_fails(&result, &words);
+        assert_fails(&result, &["再到「Stash」分頁放回來", "HEAD.lock"]);
+        // The files have to be as they were before the changes can come back.
+        let place = |words| result.output.find(words).unwrap();
+        assert!(place("中途失敗") < place("「Stash」分頁"));
+        assert!(content(&repo, "old name.txt").contains("mine"));
+        // As the message says.
+        fs::remove_file(repo.join(HEAD_LOCK)).unwrap();
+        let restore = ["restore", "--staged", "--worktree"];
+        git(&repo, &[&restore[..], &files].concat());
+        let stash = Git::new("").stashes(&repo).unwrap().remove(0);
+        if case != "conflict" {
+            assert_eq!(stash.message, "Rebase 失敗前還沒提交的修改");
+        }
+        let back = Git::new("").unstash(&repo, &stash.id, false, false);
+        assert_works(&back.result);
+        assert_eq!(state(&repo), before, "{case}");
+    });
+}
+
+/// Git has written what the other branch has into files that the user had changed as well. As these
+/// look changed then, it cannot bring the uncommitted changes back.
+#[test]
+fn files_of_the_user_that_git_has_written_are_named_as_well() {
+    let (_dir, repo) = repository();
+    git(&repo, &["switch", "--quiet", "--create", "feature"]);
+    commit_file(&repo, "same.txt", "both\n");
+    commit_file(&repo, "a new.txt", "feature\n");
+    commit_impossible_file(&repo);
+    commit_file(&repo, "same.txt", "both\n");
+    commit_file(&repo, "main.txt", "main\n");
+    commit_file(&repo, "base.txt", "main\n");
+    // Git resets all of them. It then deletes the second one, and has nothing to write into the
+    // last two.
+    for name in ["base.txt", "main.txt", "other.txt", "same.txt"] {
+        write(&repo, name, "mine\n");
+    }
+    let before = state(&repo);
+    let result = merge_or_rebase(&repo, "rebase");
+    let listed = "：\n- a new.txt\n- base.txt\n請先排除";
+    assert_fails(&result, &["可能有你還沒提交的修改", listed]);
+    assert_fails(&result, &["再到「Stash」分頁放回來"]);
+    assert_eq!(content(&repo, "base.txt"), "one\n");
+    // As the message says.
+    git(&repo, &["restore", "--staged", "--worktree", "base.txt"]);
+    fs::remove_file(repo.join("a new.txt")).unwrap();
+    let stash = git(&repo, &["rev-parse", "stash@{0}"]);
+    assert_works(&Git::new("").unstash(&repo, &stash, false, false).result);
+    assert_eq!(state(&repo), before);
+}
+
+/// Git needs the index before it changes anything.
+#[cfg(windows)]
+#[test]
+fn without_the_index_nothing_has_changed() {
+    for_all(["merge", "rebase"], |name| {
+        let (dir, repo) = conflicting();
+        write(&repo, "other.txt", "mine\n");
+        let before = state(&repo);
+        let assert_refused = |result: OpResult, words: &[&str]| {
+            fs::remove_file(repo.join(".git/index.lock")).unwrap();
+            assert_fails(&result, words);
+            assert!(!result.output.contains("Stash"), "{}", result.output);
+            assert_eq!(state(&repo), before, "{name}");
+        };
+        write(&repo, ".git/index.lock", "");
+        let words = ["其他 git 程式", "請刪除", "index.lock"];
+        assert_refused(merge_or_rebase(&repo, name), &words);
+
+        let lock = "type nul > \"%~2\\.git\\index.lock\"";
+        let app = scripted_git(dir.path(), &format!(" {name} --"), lock);
+        let result = match name {
+            "merge" => app.merge(&repo, "main", FEATURE, false),
+            _ => app.rebase(&repo, "main", FEATURE),
+        };
+        assert_refused(result, &["index.lock"]);
+    });
+}
+
+/// The user has undone a change of the own commits, which the other branch does not have either.
+#[cfg(windows)]
+#[test]
+fn work_that_the_other_branch_has_as_well_is_not_half_done() {
+    let (dir, repo) = repository();
+    branch_with(&repo, "feature", &[("a new.txt", "feature\n")]);
+    commit_file(&repo, "base.txt", "main\n");
+    write(&repo, "base.txt", "one\n");
+    let app = git_that_cannot_move_the_branch(dir.path(), "rebase");
+    let result = app.rebase(&repo, "main", FEATURE);
+    assert_fails(&result, &["不是你改的", "：\n- a new.txt\n請先排除"]);
+    assert_eq!(content(&repo, "base.txt"), "one\n");
     assert_eq!(git(&repo, &["stash", "list"]), "");
 }
 
@@ -821,10 +1127,9 @@ fn a_rebase_that_ends_at_once_keeps_uncommitted_work() {
     assert_eq!(content(&repo, "other.txt"), "mine\n");
 }
 
-/// The user stashes something else at the moment at which the app brings changes back.
+/// Git puts uncommitted changes aside in this one, and then refuses to rebase.
 #[cfg(windows)]
-#[test]
-fn a_stash_of_the_user_is_never_deleted() {
+fn with_changes_that_git_does_not_bring_back() -> (TempDir, PathBuf) {
     let (dir, repo) = repository();
     commit_file(&repo, "crlf.txt", "one\r\n");
     branch_with(&repo, "feature", &[("feature.txt", "x")]);
@@ -832,14 +1137,40 @@ fn a_stash_of_the_user_is_never_deleted() {
     expect_lf(&repo);
     write(&repo, "crlf.txt", "one\r\n");
     write(&repo, "other.txt", "mine\n");
+    (dir, repo)
+}
+
+/// The changes are back then, but nobody would know why there is still a stash.
+#[cfg(windows)]
+#[test]
+fn a_stash_that_git_does_not_delete_is_named() {
+    let (dir, repo) = with_changes_that_git_does_not_bring_back();
+    let app = scripted_git(dir.path(), " stash drop", "exit /b 1");
+    let result = app.rebase(&repo, "main", FEATURE);
+    let words = ["沒辦法刪除", "到「Stash」分頁刪除「autostash」"];
+    assert_fails(&result, &words);
+    assert_eq!(content(&repo, "other.txt"), "mine\n");
+    let stash = Git::new("").stashes(&repo).unwrap().remove(0);
+    assert_eq!(stash.message, "autostash");
+}
+
+/// The user stashes something else at the moment at which the app brings changes back.
+#[cfg(windows)]
+#[test]
+fn a_stash_of_the_user_is_never_deleted() {
+    let (dir, repo) = with_changes_that_git_does_not_bring_back();
     let lines = "echo later> \"%~2\\base.txt\"\r\n\
                  git -C \"%~2\" stash push --quiet -- base.txt < nul";
-    let app = scripted_git(dir.path(), " restore ", lines);
+    let app = scripted_git(dir.path(), " checkout-index --force", lines);
     let result = app.rebase(&repo, "main", FEATURE);
     assert_fails(&result, &["一直把某些檔案當成已修改"]);
     assert_eq!(content(&repo, "other.txt"), "mine\n");
-    let stashed = |number: &str| git(&repo, &["show", &format!("stash@{{{number}}}:base.txt")]);
-    assert_eq!([stashed("0"), stashed("1")], ["later", "one"]);
+    let left = git(
+        &repo,
+        &["log", "--walk-reflogs", "--format=%H", "refs/stash", "--"],
+    );
+    assert_eq!(left.lines().count(), 1);
+    assert_eq!(git(&repo, &["show", "stash@{0}:base.txt"]), "later");
 }
 
 #[test]
@@ -888,9 +1219,11 @@ fn a_switch_that_is_only_done_in_part_is_no_success() {
     // For git, this is a success.
     let result = Git::new("").switch_branch(&repo, FEATURE);
     let listed = format!(
-        "中途失敗，這些檔案只做到一半，內容和目前的分支不一致（不是你改的）：\n- {impossible}\n請"
+        "已經做完，但沒辦法寫入或刪除這些檔案，\
+         所以它們的內容和目前的分支不一致（不是你改的）：\n- {impossible}\n請"
     );
-    assert_fails(&result, &[&listed, "core.longpaths"]);
+    assert_fails(&result, &[&listed, "用 git restore 還原", "core.longpaths"]);
+    assert!(!result.output.contains("再試一次"), "{}", result.output);
     assert_eq!(current(&repo), "feature");
     assert_eq!(content(&repo, "other.txt"), "mine\n");
 }

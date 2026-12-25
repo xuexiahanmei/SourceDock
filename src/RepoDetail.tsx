@@ -4,7 +4,9 @@ import type { RepoState, Run } from "./App";
 import { CommitGraph } from "./CommitGraph";
 import { Conflicts, StoppedOperation } from "./Conflicts";
 import { ACTIONS, BranchDialog, type BranchAction } from "./dialogs/BranchDialog";
+import { StashDialog, whyNotStash } from "./dialogs/StashDialog";
 import { FileList, isNestedRepo } from "./FileList";
+import { Stashes } from "./Stashes";
 import { baseName, keyName, samePath, SYNC, type SyncKind } from "./util";
 
 interface Props {
@@ -29,9 +31,10 @@ interface Props {
 export function RepoDetail(props: Props) {
   const { path, state, keys, disabled } = props;
   const { status, error, log, draft = "" } = state;
-  const [tab, setTab] = useState<"graph" | "changes">("graph");
+  const [tab, setTab] = useState<"graph" | "changes" | "stashes">("graph");
   /** What the user is about to do with another branch, and its full name if it is known. */
   const [branchDialog, setBranchDialog] = useState<{ action: BranchAction; other?: string }>();
+  const [stashDialog, setStashDialog] = useState(false);
 
   const files = status?.files ?? [];
   const staged = files.filter((file) => file.staged && !file.conflicted);
@@ -47,15 +50,24 @@ export function RepoDetail(props: Props) {
   const canCommit = !disabled && staged.length > 0 && conflicted.length === 0 && !!draft.trim();
   const commit = () => canCommit && props.onCommit(draft);
 
-  // Conflicts are resolved among the changes. What has come of it can be seen in the graph.
   const isStopped = !!operation;
-  useEffect(() => setTab(isStopped ? "changes" : "graph"), [isStopped]);
+  // Those from a stash belong to no operation.
+  const hasOtherConflicts = !isStopped && !!status?.conflicted;
+  useEffect(() => {
+    // What has come of an operation can be seen in the graph.
+    if (!isStopped) setTab((tab) => (tab === "changes" ? "graph" : tab));
+  }, [isStopped]);
+  useEffect(() => {
+    // Conflicts are resolved among the changes.
+    if (isStopped || hasOtherConflicts) setTab("changes");
+  }, [isStopped, hasOtherConflicts]);
   const logBox = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    // The button may be far down in a long list of files.
-    if (log && !log.ok) logBox.current?.scrollIntoView({ block: "nearest" });
+    // The button may be far down in a long list.
+    if (log && (!log.ok || log.output)) logBox.current?.scrollIntoView({ block: "nearest" });
   }, [log]);
 
+  const notStashable = status && whyNotStash(status);
   /** A new branch needs no commit to start from, but there is nothing to merge before the first. */
   const can = (action: BranchAction) =>
     !disabled && !isStopped && (action === "switch" || !!(branch && status?.head));
@@ -143,6 +155,13 @@ export function RepoDetail(props: Props) {
                 {ACTIONS[action].name}
               </button>
             ))}
+            <button
+              title={notStashable ?? "把還沒提交的修改先收起來，之後再放回來"}
+              disabled={disabled || !!notStashable}
+              onClick={() => setStashDialog(true)}
+            >
+              Stash
+            </button>
           </div>
 
           {log && (
@@ -162,9 +181,12 @@ export function RepoDetail(props: Props) {
             <button role="tab" aria-selected={tab === "changes"} onClick={() => setTab("changes")}>
               變更 {status.changed > 0 && status.changed}
             </button>
+            <button role="tab" aria-selected={tab === "stashes"} onClick={() => setTab("stashes")}>
+              Stash {status.stashes > 0 && status.stashes}
+            </button>
           </div>
 
-          {/* Both stay, so that the graph keeps its place while the user looks at the changes. */}
+          {/* All stay, so that the graph keeps its place while the user looks at the changes. */}
           <div className="panel" role="tabpanel" aria-label="線圖" hidden={tab !== "graph"}>
             <CommitGraph
               path={path}
@@ -244,6 +266,15 @@ export function RepoDetail(props: Props) {
               </button>
             </div>
           </div>
+          <div className="panel" role="tabpanel" aria-label="Stash" hidden={tab !== "stashes"}>
+            <Stashes
+              path={path}
+              status={status}
+              visible={tab === "stashes"}
+              disabled={disabled}
+              onRun={props.onRun}
+            />
+          </div>
 
           {branchDialog && (
             <BranchDialog
@@ -253,6 +284,14 @@ export function RepoDetail(props: Props) {
               initial={branchDialog.other}
               onRun={props.onRun}
               onClose={() => setBranchDialog(undefined)}
+            />
+          )}
+          {stashDialog && (
+            <StashDialog
+              path={path}
+              status={status}
+              onRun={props.onRun}
+              onClose={() => setStashDialog(false)}
             />
           )}
         </>

@@ -14,21 +14,27 @@
 //! So SourceDock finds out which files git is going to write, and checks them before git starts.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, Metadata};
 use std::path::Path;
 use std::thread;
+use std::time::SystemTime;
 
-use super::operation::operation;
+use super::operation::{git_dir, operation};
 use super::{Git, UNFINISHED, text};
 use crate::status::{self, FileChange, Status};
 
 /// A file that git writes or deletes, or a submodule for which it notes another commit.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Write {
     pub(super) path: String,
     /// Git leaves the folder of a submodule as it is.
-    submodule: bool,
+    pub(super) submodule: bool,
+    /// Whether nothing has been there before.
+    pub(super) is_added: bool,
+    /// The mode and the id of the content, with a space between them. All of them are zeros when
+    /// git deletes the file. Empty when that is not known.
+    pub(super) entry: String,
 }
 
 impl Write {
@@ -36,7 +42,24 @@ impl Write {
         Write {
             path: path.to_owned(),
             submodule: false,
+            is_added: false,
+            entry: String::new(),
         }
+    }
+
+    pub(super) fn is_deleted(&self) -> bool {
+        self.entry.starts_with("000000 ")
+    }
+
+    /// The id of the content.
+    pub(super) fn id(&self) -> &str {
+        self.entry.split_once(' ').unwrap_or_default().1
+    }
+
+    /// Whether it is known to be a file or a link afterwards. Of a submodule, git has only the id.
+    pub(super) fn has_content(&self) -> bool {
+        let mode = self.entry.split_once(' ').unwrap_or(("000000", "")).0;
+        matches!(Kind::of(mode), Some(Kind::File | Kind::Link))
     }
 }
 
@@ -59,13 +82,25 @@ impl Kind {
     }
 }
 
+/// A file with its size and the time of its last change, if it is there.
+pub(super) type Stamped = (String, Option<(u64, SystemTime)>);
+
 /// The files of a repository, as far as something in them could be lost.
 pub(super) struct WorkTree<'a> {
     pub(super) repo: &'a Path,
     /// Its files are only those that git tracks.
     pub(super) status: Status,
-    /// What git tracks, by [`comparable`] path.
-    tracked: HashMap<String, Kind>,
+    /// The same as git has printed it.
+    changes: Vec<u8>,
+    /// The files with uncommitted changes. From then on, other programs can change them again.
+    stamped: Vec<Stamped>,
+    /// Whether git is in the middle of a cherry-pick, a revert or `git am`.
+    is_picking: bool,
+    /// What git tracks, by [`comparable`] path: the name, and what it is.
+    tracked: HashMap<String, (String, Kind)>,
+    /// Names that git tracks more than once, because they differ only in case. All but one of them
+    /// always look changed, and nobody can tell which one the file on the disk belongs to.
+    twins: HashSet<String>,
     /// Files that git has been told to take for unchanged (`assume-unchanged`). It cannot say
     /// whether they are, and some commands reset them.
     assumed: Vec<String>,
@@ -78,19 +113,24 @@ pub(super) struct WorkTree<'a> {
 
 impl Git {
     pub(super) fn work_tree<'a>(&self, repo: &'a Path) -> Result<WorkTree<'a>, String> {
-        let mut status = self.command(Some(repo));
-        status.args(["status", "--porcelain=v2", "--branch", "--no-ahead-behind"]);
-        status.args(["--untracked-files=no", "--no-renames"]);
-        status.args(["--ignore-submodules=dirty", "-z"]);
-        let (tracked, status) = thread::scope(|scope| {
+        let (tracked, changes) = thread::scope(|scope| {
             let tracked = scope.spawn(|| self.list(repo, &["ls-files", "-v", "--stage", "-z"]));
-            let status = self.checked_output(status);
-            (tracked.join().expect("listing the files panicked"), status)
+            let changes = self.tracked_changes(repo);
+            (tracked.join().expect("listing the files panicked"), changes)
         });
+        let changes = changes?;
+        let status = status::parse(&changes);
+        // Other things can happen in a submodule.
+        let files = status.files.iter().filter(|file| !file.submodule);
+        let notes = ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply/applying"];
         let mut tree = WorkTree {
             repo,
-            status: status::parse(&status?.stdout),
+            stamped: files.map(|file| stamped(repo, &file.path)).collect(),
+            is_picking: notes.iter().any(|name| self.has_noted(repo, name)),
+            status,
+            changes,
             tracked: HashMap::new(),
+            twins: HashSet::new(),
             assumed: Vec::new(),
             skipped: Vec::new(),
             folders: RefCell::default(),
@@ -108,8 +148,10 @@ impl Git {
             // other, git has deleted the file, and one that is there belongs to the user.
             if stage != "1"
                 && let Some(kind) = Kind::of(mode)
+                && tree.track(path, kind).is_some()
+                && stage == "0"
             {
-                tree.tracked.insert(comparable(path), kind);
+                tree.twins.insert(comparable(path));
             }
             if letter.starts_with(char::is_lowercase) {
                 tree.assumed.push(path.to_owned());
@@ -120,19 +162,67 @@ impl Git {
         Ok(tree)
     }
 
+    /// The uncommitted changes of the files that git tracks, for [`status::parse`].
+    fn tracked_changes(&self, repo: &Path) -> Result<Vec<u8>, String> {
+        let mut cmd = self.command(Some(repo));
+        cmd.args(["status", "--porcelain=v2", "--branch", "--no-ahead-behind"]);
+        cmd.args(["--untracked-files=no", "--no-renames"]);
+        cmd.args(["--ignore-submodules=dirty", "-z"]);
+        Ok(self.checked_output(cmd)?.stdout)
+    }
+
+    /// Fails when the files that git tracks have changed since `before`, or one of the `others` has.
+    /// Whatever has been worked out from that would no longer be right.
+    pub(super) fn refuse_meanwhile(
+        &self,
+        name: &str,
+        before: &WorkTree,
+        others: &[Stamped],
+    ) -> Result<(), String> {
+        let now = self.tracked_changes(before.repo)?;
+        if status::parse(&now).head != before.status.head {
+            return Err(format!(
+                "這個 repo 的狀態剛剛改變了，所以沒有執行「{name}」。請確認後再試一次。"
+            ));
+        }
+        let [old, now] = [&before.changes, &now].map(|list| String::from_utf8_lossy(list));
+        // What git says about the branch names no files. It can change when something is fetched.
+        let [old, now] = [&old, &now].map(|list| list.split('\0').collect::<HashSet<_>>());
+        let changed = old.symmetric_difference(&now);
+        let changed = changed.flat_map(|entry| status::parse(entry.as_bytes()).files);
+        let edited = before.stamped.iter().chain(others);
+        let edited = edited.filter(|file| !is_unchanged(before.repo, file));
+        refuse(
+            changed
+                .map(|file| file.path)
+                .chain(edited.map(|(path, _)| path.clone())),
+            &format!("這些檔案剛剛又改變了，可能有其他程式正在寫入它們，所以沒有執行「{name}」"),
+            "請再試一次。",
+        )
+    }
+
     /// What a `diff` or `log` between commits lists as changed. A renamed file counts as two.
     pub(super) fn writes(&self, repo: &Path, args: &[&str]) -> Result<Vec<Write>, String> {
         let (command, args) = args.split_at(1);
-        let format = ["-z", "--raw", "--no-renames", "--ignore-submodules=none"];
-        let list = self.list(repo, &[command, &format, args, &["--"]].concat())?;
+        let format = ["-z", "--raw", "--no-abbrev", "--no-renames"];
+        let all = ["--ignore-submodules=none"];
+        let list = self.list(repo, &[command, &format, &all, args, &["--"]].concat())?;
         let mut fields = list.into_iter();
         let mut writes = Vec::new();
         // For each change a colon, the old and the new mode, two ids and a letter, then the path.
         while let (Some(info), Some(path)) = (fields.next(), fields.next()) {
-            let mut kinds = info.trim_start_matches(':').split(' ').map(Kind::of);
-            let (old, new) = (kinds.next().flatten(), kinds.next().flatten());
-            let submodule = new.or(old) == Some(Kind::Submodule);
-            writes.push(Write { path, submodule });
+            let info: Vec<_> = info.trim_start_matches(':').split(' ').collect();
+            let [old, new, _, id, ..] = info[..] else {
+                continue;
+            };
+            let kinds = [old, new].map(Kind::of);
+            writes.push(Write {
+                path,
+                // A file that becomes a submodule is deleted, and the other way round.
+                submodule: kinds.iter().flatten().all(|kind| *kind == Kind::Submodule),
+                is_added: kinds[0].is_none(),
+                entry: format!("{new} {id}"),
+            });
         }
         Ok(writes)
     }
@@ -145,6 +235,21 @@ impl Git {
         ours: &str,
         theirs: &str,
     ) -> Result<Vec<Write>, String> {
+        let (tree, conflicts) = self.merge_tree(repo, ours, theirs)?;
+        let mut writes = self.writes(repo, &["diff", ours, &tree])?;
+        // Git can leave a file with a conflict as it was, for example when only the other side has
+        // deleted it.
+        writes.extend(conflicts);
+        Ok(writes)
+    }
+
+    /// The tree that merging `theirs` into `ours` makes, and the files with conflicts.
+    pub(super) fn merge_tree(
+        &self,
+        repo: &Path,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<(String, Vec<Write>), String> {
         // In a partial clone, this can fetch files.
         let mut cmd = self.network_command(repo);
         cmd.args(["merge-tree", "--write-tree", "--no-messages", "-z"]);
@@ -162,18 +267,16 @@ impl Git {
                 false => error,
             });
         }
-        let mut writes = self.writes(repo, &["diff", ours, tree])?;
-        // Git can leave a file with a conflict as it was, for example when only the other side has
-        // deleted it. For each version of such a file: the mode, the id, the stage, a tab and the
+        // For each version of a file with a conflict: the mode, the id, the stage, a tab and the
         // path.
-        writes.extend(printed.filter_map(|entry| {
+        let conflicts = printed.filter_map(|entry| {
             let (version, path) = entry.split_once('\t')?;
             Some(Write {
-                path: path.to_owned(),
                 submodule: version.starts_with("160000 "),
+                ..Write::file(path)
             })
-        }));
-        Ok(writes)
+        });
+        Ok((tree.to_owned(), conflicts.collect()))
     }
 
     /// What a rebase writes when it makes the changes of `commits` again, one after the other. A
@@ -208,9 +311,10 @@ impl Git {
         for write in writes.iter().chain(&other.0) {
             for (old, new) in &folders {
                 if let Some(rest) = write.path.strip_prefix(old) {
-                    let path = format!("{new}{rest}");
-                    let submodule = write.submodule;
-                    moved.push(Write { path, submodule });
+                    moved.push(Write {
+                        submodule: write.submodule,
+                        ..Write::file(&format!("{new}{rest}"))
+                    });
                 }
             }
         }
@@ -260,61 +364,15 @@ impl Git {
         self.list(repo, &[&diff[..], &format, args, &["--"]].concat())
     }
 
-    /// Puts the uncommitted changes that `stash` holds back into the files that no longer have
-    /// them. Returns `false` when they cannot come back without replacing something else.
-    ///
-    /// `git stash apply` would not do: it refuses when a file always looks changed to git, for
-    /// example because of its line endings.
-    pub(super) fn bring_back(&self, repo: &Path, stash: &str) -> Result<bool, String> {
-        let [before, index] = ["^1", "^2"].map(|parent| format!("{stash}{parent}"));
-        if !self.changed_files(repo, &[&before, &index])?.is_empty() {
-            // What was staged would no longer be.
-            return Ok(false);
-        }
-        let changed = self.changed_files(repo, &[&before, stash])?;
-        let missing = || -> Result<Vec<String>, String> {
-            let mut files = self.changed_files(repo, &[stash])?;
-            files.retain(|path| changed.contains(path));
-            Ok(files)
-        };
-        let files = missing()?;
-        if files.is_empty() {
-            return Ok(true);
-        }
-        let tree = self.work_tree(repo)?;
-        let moved = self.changed_files(repo, &[&before, "HEAD"])?;
-        let is_newer = |path: &String| {
-            let looks_changed = tree.status.files.iter().any(|file| file.path == *path);
-            moved.contains(path)
-                || tree.in_the_way(&Write::file(path)).is_some()
-                || (looks_changed && !self.is_as_committed(repo, path))
-        };
-        if files.iter().any(is_newer) {
-            return Ok(false);
-        }
-        let restore = ["restore", "--worktree", "--source", stash];
-        self.change_index(repo, &restore, &files)?;
-        Ok(missing()?.is_empty())
-    }
-
-    /// Whether a file is missing or exactly as git writes it, even if it looks changed to git.
-    fn is_as_committed(&self, repo: &Path, path: &str) -> bool {
-        let Ok(content) = fs::read(repo.join(path)) else {
-            return repo.join(path).symlink_metadata().is_err();
-        };
-        let mut cmd = self.command(Some(repo));
-        cmd.args(["cat-file", "--filters", &format!("HEAD:{path}")]);
-        self.checked_output(cmd)
-            .is_ok_and(|committed| committed.stdout == content)
-    }
-
     /// Names the files that git was going to write and has left neither as they were nor as they
-    /// should be, because it could not write one of them.
+    /// should be, because it could not write one of them. `is_saved` tells whether the stash has
+    /// the uncommitted changes that the user had before.
     pub(super) fn half_written(
         &self,
         before: &WorkTree,
         writes: &[Write],
         result: &Result<String, String>,
+        is_saved: bool,
     ) -> Option<String> {
         let (Ok(message) | Err(message)) = result;
         let failed = result.is_err() && operation(before.repo).is_none();
@@ -322,32 +380,72 @@ impl Git {
             return None;
         }
         let now = self.work_tree(before.repo).ok()?;
-        let before: HashSet<_> = before.status.files.iter().map(|file| &file.path).collect();
-        let changed = now.status.files.iter();
-        let changed = changed.filter(|file| file.unstaged.is_some() && !file.conflicted);
+        let own: HashSet<_> = before.status.files.iter().map(|file| &file.path).collect();
+        // When git could only not move the branch, the changes are staged as well. Those of a merge
+        // or rebase that has stopped are as they should be.
+        let is_staged = |file: &&FileChange| failed && file.staged.is_some();
+        let written = match is_saved {
+            true => self.written(
+                &now,
+                writes.iter().filter(|write| own.contains(&write.path)),
+            ),
+            false => HashSet::new(),
+        };
+        let is_changed = |file: &&FileChange| match own.contains(&file.path) {
+            // A rebase then puts the changes of the user in the files of the other branch. But what
+            // another program has written since then is not in the stash.
+            true => is_saved && is_staged(file) || written.contains(&file.path),
+            false => is_staged(file) || file.unstaged.is_some() && !file.conflicted,
+        };
+        let changed = now.status.files.iter().filter(is_changed);
         let changed: HashSet<_> = changed.map(|file| &file.path).collect();
-        let files = writes
-            .iter()
-            .filter(|write| !write.submodule && !before.contains(&write.path))
-            .filter_map(|write| match changed.contains(&write.path) {
-                true => Some(write.path.clone()),
-                false => now.in_the_way(write),
-            });
-        refuse(
-            files,
-            "git 中途失敗，這些檔案只做到一半，內容和目前的分支不一致（不是你改的）",
-            "請先排除下面的問題，再到終端機用 git restore 還原它們；多出來的檔案請刪除。",
-        )
-        .err()
+        let files = writes.iter().filter(|write| !write.submodule);
+        let files = files.filter_map(|write| match changed.contains(&write.path) {
+            true => Some(write.path.clone()),
+            false if own.contains(&write.path) => None,
+            false => now.in_the_way(write),
+        });
+        let reason = match result {
+            Ok(_) => {
+                "git 已經做完，但沒辦法寫入或刪除這些檔案，\
+                 所以它們的內容和目前的分支不一致（不是你改的）"
+            }
+            Err(_) if is_saved => {
+                "git 中途失敗，這些檔案只做到一半，內容和目前的分支不一致，\
+                 裡面也可能有你還沒提交的修改"
+            }
+            Err(_) => "git 中途失敗，這些檔案只做到一半，內容和目前的分支不一致（不是你改的）",
+        };
+        let restore = match failed {
+            true => "git restore --staged --worktree",
+            false => "git restore",
+        };
+        let remedy =
+            format!("請先排除下面的問題，再到終端機用 {restore} 還原它們；多出來的檔案請刪除。");
+        refuse(files, reason, &remedy).err()
+    }
+
+    /// The files that are there as git was going to write them.
+    fn written<'a>(
+        &self,
+        tree: &WorkTree,
+        writes: impl Iterator<Item = &'a Write>,
+    ) -> HashSet<String> {
+        let files = writes.filter(|write| tree.has_file(&write.path));
+        let files: Vec<_> = files.cloned().collect();
+        let others = self.differing(tree.repo, files.clone(), &[], None);
+        let others = others.unwrap_or_else(|_| files.clone());
+        let written = files.into_iter().filter(|file| !others.contains(file));
+        written.map(|file| file.path).collect()
     }
 }
 
 /// The checks before git starts. `name` is what the user has chosen to do.
 impl WorkTree<'_> {
-    /// Fails in the middle of a merge or rebase, and when there are conflicts.
+    /// Fails in the middle of a merge, rebase or cherry-pick, and when there are conflicts.
     pub(super) fn refuse_unfinished(&self) -> Result<(), String> {
         let has_conflicts = self.status.files.iter().any(|file| file.conflicted);
-        match has_conflicts || operation(self.repo).is_some() {
+        match has_conflicts || self.is_picking || operation(self.repo).is_some() {
             true => Err(UNFINISHED.to_owned()),
             false => Ok(()),
         }
@@ -360,7 +458,46 @@ impl WorkTree<'_> {
         refuse(
             staged.map(|file| file.path.clone()),
             &format!("這些檔案有已暫存但還沒提交的修改，所以沒有執行「{name}」"),
-            "請先提交或取消暫存，再試一次。",
+            "請先提交、取消暫存，或用「Stash」收起來，再試一次。",
+        )
+    }
+
+    /// Fails when new files are staged without their content. Git cannot put them aside.
+    pub(super) fn refuse_without_content(&self, name: &str) -> Result<(), String> {
+        let files = self.status.files.iter();
+        refuse(
+            files
+                .filter(|file| file.unstaged == Some('A'))
+                .map(|file| file.path.clone()),
+            &format!(
+                "這些新檔案只加入了名稱（git add --intent-to-add），還沒暫存內容，\
+                 git 沒辦法收起來，所以沒有執行「{name}」"
+            ),
+            "請先暫存或取消暫存它們，再試一次。",
+        )
+    }
+
+    /// Fails before the first commit of a branch, because git compares changes with a commit.
+    pub(super) fn refuse_without_commit(&self, name: &str) -> Result<(), String> {
+        match &self.status.head {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "目前的分支還沒有任何 commit，所以沒有執行「{name}」。請先提交一次，再試一次。"
+            )),
+        }
+    }
+
+    /// Fails when one of two files whose names differ only in case looks changed. Git would put a
+    /// change aside that is none, and never bring it back.
+    pub(super) fn refuse_twins(&self, name: &str) -> Result<(), String> {
+        let files = self.status.files.iter().map(|file| file.path.clone());
+        refuse(
+            files.filter(|path| self.twins.contains(&comparable(path))),
+            &format!(
+                "這些檔案在 git 裡各有兩個只差大小寫的名稱，在這台電腦上卻是同一個檔案，\
+                 git 分不清楚改的是哪一個，所以沒有執行「{name}」"
+            ),
+            "請先在終端機用 git 改掉或刪除其中一個名稱並提交，再試一次。",
         )
     }
 
@@ -377,18 +514,37 @@ impl WorkTree<'_> {
         )
     }
 
+    /// Fails when git could not bring back files with uncommitted changes, or some of the `others`,
+    /// once it has reset them. On Windows, it saves a file of 4 GB without a word, but it cannot read
+    /// that again.
+    pub(super) fn refuse_too_large(&self, name: &str, others: &[Stamped]) -> Result<(), String> {
+        let is_too_large = |(_, found): &&Stamped| {
+            cfg!(windows) && found.is_some_and(|(size, _)| size > u32::MAX.into())
+        };
+        let large = self.stamped.iter().chain(others).filter(is_too_large);
+        refuse(
+            large.map(|(path, _)| path.clone()),
+            &format!(
+                "這些檔案有 4 GB 以上，git 在 Windows 上存得進去卻讀不回來，所以沒有執行「{name}」"
+            ),
+            "請先把它們移到別的地方，再試一次。",
+        )
+    }
+
     /// Fails when writing the files would replace something that git does not know about.
     pub(super) fn refuse_to_overwrite(&self, name: &str, writes: &[Write]) -> Result<(), String> {
         // A rebase can write the same file several times.
-        let places: BTreeSet<_> = writes.iter().collect();
-        refuse(
-            places.iter().filter_map(|write| self.in_the_way(write)),
-            &format!(
-                "這些檔案或資料夾沒有受 git 管理（可能列在 .gitignore），\
-                 「{name}」可能會蓋掉或刪除它們，所以沒有執行"
-            ),
-            "請先把它們移到別的地方，再試一次。",
-        )?;
+        let places = writes
+            .iter()
+            .map(|write| ((&write.path, write.submodule), write));
+        let places: BTreeMap<_, _> = places.collect();
+        let others = places.values().filter_map(|write| self.in_the_way(write));
+        refuse_to_lose(name, others)?;
+        self.refuse_hidden(name, writes)
+    }
+
+    /// Fails when git has been told not to look at some of the files.
+    pub(super) fn refuse_hidden(&self, name: &str, writes: &[Write]) -> Result<(), String> {
         let written = files_of(writes);
         let hidden = self.assumed.iter().chain(&self.skipped);
         let hidden = hidden.filter(|path| written.contains(path.as_str()) && self.exists(path));
@@ -402,16 +558,39 @@ impl WorkTree<'_> {
         )
     }
 
+    /// Fails when resetting the files would delete more than their own content, which has been saved
+    /// before: git makes room for a file by deleting the folder that has taken its place, and it
+    /// follows a link to another folder. It also deletes a file that has taken the place of a
+    /// submodule, and does not save that.
+    pub(super) fn refuse_to_delete(&self, name: &str, files: &[Write]) -> Result<(), String> {
+        let is_saved = |file: &&Write| {
+            self.kind(&file.path) != Some(Kind::Submodule) && self.has_file(&file.path)
+        };
+        let others = files.iter().filter(|file| !is_saved(file));
+        refuse_to_lose(name, others.filter_map(|file| self.in_the_way(file)))
+    }
+
     /// Fails when files with uncommitted changes are among those that will be different.
     pub(super) fn refuse_to_change(&self, name: &str, writes: &[Write]) -> Result<(), String> {
         let written = files_of(writes);
         let uncommitted = self.status.files.iter().map(|file| &file.path);
         let both = uncommitted.filter(|path| written.contains(path.as_str()));
-        refuse(
-            both.cloned(),
-            &format!("這些檔案有還沒提交的修改，而「{name}」也會改到它們，所以沒有執行"),
-            "請先提交這些修改，再試一次。",
-        )
+        refuse_changed(name, both.cloned())
+    }
+
+    /// Fails when another git is at work, or was killed and has left its lock behind. Git itself
+    /// notices that only when it wants to move the branch, after it has changed all files.
+    pub(super) fn refuse_other_git(&self, name: &str) -> Result<(), String> {
+        let lock = git_dir(self.repo).join("HEAD.lock");
+        match lock.exists() {
+            true => Err(format!(
+                "可能有其他 git 程式正在使用這個 repo，所以沒有執行「{name}」。\
+                 請等它結束，再試一次。如果沒有，就是之前的 git 沒有正常結束：\
+                 請刪除它留下的 {}，再試一次。",
+                lock.display()
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Fails when git could not write the files, because another program has them open.
@@ -439,7 +618,7 @@ impl WorkTree<'_> {
             match changed.find(|file| file.path == *path) {
                 Some(file) => file.staged.is_none(),
                 // A new file is not tracked then.
-                None => !self.tracked.contains_key(&comparable(path)) && self.exists(path),
+                None => !self.tracks(path) && self.exists(path),
             }
         };
         refuse(
@@ -464,8 +643,8 @@ impl WorkTree<'_> {
     /// The files with uncommitted changes, for a command that resets them.
     pub(super) fn uncommitted(&self) -> impl Iterator<Item = Write> {
         self.status.files.iter().map(|file| Write {
-            path: file.path.clone(),
-            submodule: self.tracked.get(&comparable(&file.path)) == Some(&Kind::Submodule),
+            submodule: file.submodule,
+            ..Write::file(&file.path)
         })
     }
 
@@ -473,31 +652,52 @@ impl WorkTree<'_> {
     ///
     /// `git ls-files --others` would not do: it does not look into other repositories inside of
     /// this one.
-    fn in_the_way(&self, write: &Write) -> Option<String> {
+    pub(super) fn in_the_way(&self, write: &Write) -> Option<String> {
+        let (place, found) = self.obstacle(&write.path)?;
+        if found.is_dir() {
+            return (!write.submodule && self.has_untracked(&place)).then_some(place);
+        }
+        let is_tracked = match self.kind(&place) {
+            Some(Kind::File) => !found.is_symlink(),
+            // Where links are not possible, git writes a file instead.
+            Some(Kind::Link) => !is_junction(&self.repo.join(&place)),
+            Some(Kind::Submodule) | None => false,
+        };
+        (!is_tracked).then_some(place)
+    }
+
+    /// Whether git has been told to leave this file alone, as in a sparse checkout.
+    pub(super) fn is_skipped(&self, path: &str) -> bool {
+        self.skipped.iter().any(|skipped| skipped == path)
+    }
+
+    /// Whether there is an ordinary file at this path.
+    pub(super) fn has_file(&self, path: &str) -> bool {
+        let found = self.obstacle(path);
+        found.is_some_and(|(place, found)| place == path && found.is_file())
+    }
+
+    /// What is already there: all of the path, or a file or link where one of its folders should be.
+    pub(super) fn obstacle(&self, path: &str) -> Option<(String, Metadata)> {
         let mut place = String::new();
-        for name in write.path.split('/') {
+        let mut names = path.split('/').peekable();
+        while let Some(name) = names.next() {
             if !place.is_empty() {
                 place.push('/');
             }
             place.push_str(name);
-            if self.folders.borrow().contains(&place) {
+            let is_last = names.peek().is_none();
+            if !is_last && self.folders.borrow().contains(&place) {
                 continue;
             }
             let found = self.repo.join(&place).symlink_metadata().ok()?;
             // A link to a folder, such as a junction, is none.
-            if found.is_dir() {
-                self.folders.borrow_mut().insert(place.clone());
-                continue;
+            if is_last || !found.is_dir() {
+                return Some((place, found));
             }
-            let is_tracked = match self.tracked.get(&comparable(&place)) {
-                Some(Kind::File) => !found.is_symlink(),
-                // Where links are not possible, git writes a file instead.
-                Some(Kind::Link) => !is_junction(&self.repo.join(&place)),
-                Some(Kind::Submodule) | None => false,
-            };
-            return (!is_tracked).then_some(place);
+            self.folders.borrow_mut().insert(place.clone());
         }
-        (!write.submodule && self.has_untracked(&place)).then_some(place)
+        None
     }
 
     /// Whether there are files in the folder that git does not track.
@@ -509,9 +709,34 @@ impl WorkTree<'_> {
             let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
             match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 true => self.has_untracked(&path),
-                false => !self.tracked.contains_key(&comparable(&path)),
+                false => !self.tracks(&path),
             }
         })
+    }
+
+    fn track(&mut self, path: &str, kind: Kind) -> Option<(String, Kind)> {
+        self.tracked
+            .insert(comparable(path), (path.to_owned(), kind))
+    }
+
+    /// From now on, treats a file that git has written like those that it tracks.
+    pub(super) fn track_file(&mut self, path: &str) {
+        self.track(path, Kind::File);
+    }
+
+    /// What git tracks under this name, whatever its case is.
+    fn kind(&self, path: &str) -> Option<Kind> {
+        self.tracked.get(&comparable(path)).map(|(_, kind)| *kind)
+    }
+
+    fn tracks(&self, path: &str) -> bool {
+        self.kind(path).is_some()
+    }
+
+    /// The name under which git tracks a file. On the disk, it can have another case.
+    pub(super) fn tracked_name(&self, path: &str) -> Option<&str> {
+        let tracked = self.tracked.get(&comparable(path));
+        tracked.map(|(name, _)| name.as_str())
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -539,15 +764,16 @@ fn files_of(writes: &[Write]) -> HashSet<&str> {
 }
 
 /// On Windows, names that differ only in case are the same file.
-fn comparable(path: &str) -> String {
+pub(super) fn comparable(path: &str) -> String {
     match cfg!(windows) {
         true => path.to_lowercase(),
         false => path.to_owned(),
     }
 }
 
-/// Whether git has printed that it could not write or delete a file.
-fn has_write_errors(message: &str) -> bool {
+/// Whether git has printed that it could not write or delete a file. It may still have called that
+/// a success.
+pub(super) fn has_write_errors(message: &str) -> bool {
     let errors = ["error: unable to ", "warning: unable to unlink "];
     let mut lines = message.lines();
     lines.any(|line| errors.iter().any(|error| line.starts_with(error)))
@@ -570,6 +796,41 @@ fn is_locked(file: &Path) -> bool {
 #[cfg(not(windows))]
 fn is_locked(_: &Path) -> bool {
     false
+}
+
+pub(super) fn stamped(repo: &Path, path: &str) -> Stamped {
+    let found = repo.join(path).symlink_metadata();
+    let time = |found: Metadata| Some((found.len(), found.modified().ok()?));
+    (path.to_owned(), found.ok().and_then(time))
+}
+
+/// Whether nobody has changed a file since then.
+pub(super) fn is_unchanged(repo: &Path, file: &Stamped) -> bool {
+    stamped(repo, &file.0) == *file
+}
+
+/// Fails if there are any files. They have uncommitted changes and would be written.
+pub(super) fn refuse_changed(
+    name: &str,
+    files: impl Iterator<Item = String>,
+) -> Result<(), String> {
+    refuse(
+        files,
+        &format!("這些檔案有還沒提交的修改，而「{name}」也會改到它們，所以沒有執行"),
+        "請先提交這些修改，或用「Stash」收起來，再試一次。",
+    )
+}
+
+/// Fails if there is anything that git does not know about and would overwrite or delete.
+fn refuse_to_lose(name: &str, places: impl Iterator<Item = String>) -> Result<(), String> {
+    refuse(
+        places,
+        &format!(
+            "這些檔案或資料夾沒有受 git 管理（可能列在 .gitignore），\
+             「{name}」可能會蓋掉或刪除它們，所以沒有執行"
+        ),
+        "請先把它們移到別的地方，再試一次。",
+    )
 }
 
 /// Fails if there are any files, and lists the first few between the reason and the remedy.

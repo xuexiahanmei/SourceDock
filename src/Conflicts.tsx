@@ -109,7 +109,7 @@ const SIDES: Record<Operation["kind"] | "other", Record<Side, string>> = {
   merge: { ours: "目前分支", theirs: "另一個分支" },
   // The space separates it from the Chinese text that follows.
   rebase: { ours: "另一個分支", theirs: "自己的 commit " },
-  other: { ours: "目前分支", theirs: "套用進來的修改" },
+  other: { ours: "目前分支", theirs: "另一邊" },
 };
 
 /** By the letters git uses for a conflict: which sides have a version of the file. */
@@ -128,7 +128,7 @@ const versions = (file: FileChange) => VERSIONS[`${file.staged}${file.unstaged}`
 interface ConflictsProps {
   path: string;
   files: FileChange[];
-  /** Missing when the conflicts come from something else, such as a cherry-pick. */
+  /** Missing when the conflicts come from something else, such as a stash. */
   kind?: Operation["kind"];
   disabled: boolean;
   onRun: Run;
@@ -175,7 +175,10 @@ export function Conflicts({ path, files, kind, disabled, onRun }: ConflictsProps
           全部標記為已解決
         </button>
       </h3>
-      <p className="muted">在編輯器改好並存檔，再標記為已解決；也可以直接用其中一邊的版本。</p>
+      <p className="muted">
+        在編輯器改好並存檔，再標記為已解決；也可以直接用其中一邊的版本。
+        {!kind && "另一邊是套用進來的修改，例如 stash。"}
+      </p>
       <FileList
         files={files}
         letter={() => "U"}

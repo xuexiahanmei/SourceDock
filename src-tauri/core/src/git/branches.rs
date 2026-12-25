@@ -7,7 +7,7 @@ use std::thread;
 
 use serde::Serialize;
 
-use super::{Git, OpResult, noted};
+use super::{Failure, Git, OpResult, noted};
 
 pub(super) const LOCAL: &str = "refs/heads/";
 const REMOTE: &str = "refs/remotes/";
@@ -113,6 +113,7 @@ impl Git {
             tree.refuse_to_overwrite(name, &writes)?;
             tree.refuse_to_change(name, &writes)?;
             tree.refuse_locked(name, &writes)?;
+            tree.refuse_other_git(name)?;
 
             // In a partial clone, this can fetch files.
             let mut cmd = self.network_command(repo);
@@ -135,7 +136,7 @@ impl Git {
             };
             let result = self.run(cmd, None);
             let mut notes: Vec<_> = self.note_switch(repo, name, &result).into_iter().collect();
-            notes.extend(self.half_written(&tree, &writes, &result));
+            notes.extend(self.half_written(&tree, &writes, &result, false));
             noted(result, notes)
         })
     }
@@ -175,7 +176,7 @@ impl Git {
     /// Merges `other` into `branch`, which has to be the current one. With `always_commit`, this
     /// creates a merge commit even when the branch could simply move forward.
     pub fn merge(&self, repo: &Path, branch: &str, other: &str, always_commit: bool) -> OpResult {
-        OpResult::of(|| {
+        OpResult::of(|| -> Result<String, Failure> {
             let (tree, writes, is_behind) = thread::scope(|scope| {
                 let writes = scope.spawn(|| self.merge_writes(repo, "HEAD", other));
                 let is_behind = scope.spawn(|| {
@@ -196,17 +197,18 @@ impl Git {
                 // the files that it has to write.
                 tree.refuse_staged(name)?;
                 tree.refuse_assumed(name)?;
+                tree.refuse_too_large(name, &[])?;
                 let uncommitted: Vec<_> = tree.uncommitted().collect();
                 tree.refuse_to_overwrite(name, &uncommitted)?;
             }
             tree.refuse_to_overwrite(name, &writes)?;
             tree.refuse_to_change(name, &writes)?;
             tree.refuse_locked(name, &writes)?;
+            tree.refuse_other_git(name)?;
 
             self.expect_branch(repo, branch)?;
             let backup = match creates_commit {
-                // Empty when there is nothing to keep.
-                true => self.read(Some(repo), &["stash", "create"])?,
+                true => self.backup(repo)?,
                 false => String::new(),
             };
             let kind = match other.starts_with(REMOTE) {
@@ -224,7 +226,7 @@ impl Git {
             // With autostash, git could leave conflict markers in uncommitted work.
             cmd.arg("--no-autostash");
             cmd.args(["-m", &message, other]);
-            let output = self.change_history(cmd, &tree, &writes, &backup)?;
+            let output = self.change_history(name, cmd, &tree, &writes, &backup)?;
 
             // If the user has switched to another branch at the last moment, git has changed that
             // one. The commit can also be missing because a fetch has moved `other` since then.
@@ -236,7 +238,8 @@ impl Git {
                     "Merge 時剛好切換了分支，所以「{branch}」沒有變更，「{}」可能合併進了切換後的分支。\
                      請檢查這兩個分支。",
                     short_name(other)
-                ));
+                )
+                .into());
             }
             Ok(output)
         })
@@ -268,6 +271,7 @@ impl Git {
             let name = "Rebase";
             tree.refuse_staged(name)?;
             tree.refuse_assumed(name)?;
+            tree.refuse_too_large(name, &[])?;
             let end = end?;
             // Git resets the files with uncommitted changes when it puts these aside.
             let mut writes = [start?, steps?, end.clone()].concat();
@@ -275,8 +279,11 @@ impl Git {
             tree.refuse_to_overwrite(name, &writes)?;
             tree.refuse_to_change(name, &end)?;
             tree.refuse_locked(name, &writes)?;
+            tree.refuse_other_git(name)?;
 
             self.expect_branch(repo, branch)?;
+            // Git also puts them aside itself, but not always back where they were.
+            let backup = self.backup(repo)?;
             let mut cmd = self.history_command(repo, &[], "rebase");
             cmd.arg(match tree.status.files.is_empty() {
                 true => "--no-autostash",
@@ -287,7 +294,7 @@ impl Git {
             cmd.arg("--strategy=ort");
             // With its name, git can only move this branch, whatever is checked out by then.
             cmd.args([onto, branch]);
-            self.change_history(cmd, &tree, &writes, "")
+            self.change_history(name, cmd, &tree, &writes, &backup)
         })
     }
 }

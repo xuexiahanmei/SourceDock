@@ -336,7 +336,7 @@ fn a_commit_contains_everything_that_has_been_merged() {
                 app.rebase(&repo, "feature", MAIN)
             }
         };
-        assert_fails(&result, &["「繼續」"]);
+        assert_stops(&result, &["「繼續」"]);
         let file = strings(&["base.txt"]);
         app.resolve(&repo, &file, Some(Side::Theirs)).unwrap();
         for file in ["gone.txt", "new.txt", "other.txt"] {
@@ -455,7 +455,7 @@ fn conflicts_in_hidden_folders_can_be_resolved() {
         assert!(!repo.join("hidden").exists());
 
         let result = app.merge(&repo, "main", FEATURE, false);
-        assert_fails(&result, &["「繼續」"]);
+        assert_stops(&result, &["「繼續」"]);
         write(&repo, "hidden/both.txt", "both\n");
         app.resolve(&repo, &files, side).unwrap();
         assert_works(&resume(&repo, Resume::Continue));
@@ -576,7 +576,7 @@ fn a_rebase_that_stops_can_go_on_skip_or_be_given_up() {
                 assert!(repo.join(".git/rebase-apply").exists());
             } else {
                 let result = app.rebase(&repo, "feature", MAIN);
-                assert_fails(&result, &["「繼續」"]);
+                assert_stops(&result, &["「繼續」"]);
                 // Git's hints about commands to type would only confuse.
                 assert!(!result.output.contains("git rebase --continue"));
                 assert!(repo.join(".git/rebase-merge").exists());

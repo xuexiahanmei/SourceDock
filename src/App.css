@@ -398,6 +398,8 @@ dialog > header {
   border-width: 0 0 2px;
   border-color: transparent;
   border-radius: 0;
+  /* The line below the tabs would have gaps otherwise. */
+  background: none;
   color: var(--muted);
 }
 
@@ -696,16 +698,22 @@ section h3 {
 }
 
 .files button,
+.stashes .buttons button,
 section h3 button {
   padding: 1px 9px;
   font-size: 12px;
   font-weight: 400;
 }
 
-.files .buttons {
+.files .buttons,
+.stashes .buttons {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.stashes .buttons {
+  align-items: start;
 }
 
 .conflicts .files li {
@@ -718,6 +726,56 @@ section h3 button {
   /* Below the name of the file, as wide as the list. */
   flex-basis: 100%;
   padding-left: 24px;
+}
+
+.stashes > li {
+  padding: 8px 0;
+}
+
+.stashes > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.stashes .summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.stashes .summary > div {
+  flex: 1;
+  min-width: 200px;
+}
+
+.stashes .link {
+  color: inherit;
+  font-weight: 600;
+  /* The next lines start below the text, not below the arrow. */
+  padding-left: 16px;
+  text-align: left;
+  text-indent: -16px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.stashes .link:hover:enabled {
+  background: none;
+}
+
+.stashes p,
+.stashes .files {
+  /* Below the text of the button, not below its arrow. */
+  padding-left: 16px;
+}
+
+.stashes .summary p {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.stashes .files {
+  margin-top: 4px;
 }
 
 .letter {
@@ -765,6 +823,7 @@ dialog {
   border-radius: 10px;
   background: var(--panel);
   color: inherit;
+  overflow-wrap: anywhere;
 }
 
 dialog::backdrop {

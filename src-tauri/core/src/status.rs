@@ -11,6 +11,8 @@ pub struct Status {
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    /// Only with `--show-stash`, and not from a git before 2.35.
+    pub stashes: usize,
     pub files: Vec<FileChange>,
 }
 
@@ -25,6 +27,9 @@ pub struct FileChange {
     /// Status letter of the change that is not staged, if any. `?` means untracked.
     pub unstaged: Option<char>,
     pub conflicted: bool,
+    /// Whether it is a submodule and nothing else: not a file in the newest commit, for example,
+    /// that has been replaced by one. Only `git status` tells.
+    pub submodule: bool,
 }
 
 pub fn parse(output: &[u8]) -> Status {
@@ -59,6 +64,11 @@ pub fn parse(output: &[u8]) -> Status {
         let mut letters = fields.next().unwrap_or_default().chars();
         let mut letter = || letters.next().filter(|c| *c != '.');
         let (staged, unstaged) = (letter(), letter());
+        // After a field about the state of a submodule come the modes: in the newest commit, in the
+        // index and on the disk. A conflict has one for each version instead of the first two.
+        let modes = if kind == "u" { 4 } else { 3 };
+        let mut modes = fields.by_ref().skip(1).take(modes);
+        let submodule = modes.all(|mode| matches!(mode, "160000" | "000000"));
         status.files.push(FileChange {
             path: fields.last().unwrap_or_default().to_owned(),
             orig_path: (kind == "2")
@@ -67,6 +77,7 @@ pub fn parse(output: &[u8]) -> Status {
             staged,
             unstaged,
             conflicted: kind == "u",
+            submodule,
         });
     }
     status
@@ -80,6 +91,7 @@ fn parse_header(header: &str, status: &mut Status) {
         "branch.oid" if value != "(initial)" => status.head = Some(value.to_owned()),
         "branch.head" if value != "(detached)" => status.branch = Some(value.to_owned()),
         "branch.upstream" => status.upstream = Some(value.to_owned()),
+        "stash" => status.stashes = value.parse().unwrap_or_default(),
         "branch.ab" => {
             let mut counts = value
                 .split(' ')
@@ -100,12 +112,14 @@ mod tests {
     #[test]
     fn reads_branch_headers() {
         let status = parse(
-            b"# branch.oid abc123\0# branch.head dev\0# branch.upstream origin/dev\0# branch.ab +2 -13\0",
+            b"# branch.oid abc123\0# branch.head dev\0# branch.upstream origin/dev\0# branch.ab +2 -13\0\
+              # stash 4\0",
         );
         assert_eq!(status.head.as_deref(), Some("abc123"));
         assert_eq!(status.branch.as_deref(), Some("dev"));
         assert_eq!(status.upstream.as_deref(), Some("origin/dev"));
         assert_eq!((status.ahead, status.behind), (2, 13));
+        assert_eq!(status.stashes, 4);
         assert!(status.files.is_empty());
     }
 
@@ -125,6 +139,10 @@ mod tests {
              1 MM {IDS} 中文 檔名.txt\0\
              2 R. {IDS} R100 new name.txt\0old name.txt\0\
              u UU N... 100644 100644 100644 100644 1 2 3 both sides.txt\0\
+             1 .M SC.. 160000 160000 160000 1111111 1111111 a submodule\0\
+             1 .D S... 160000 160000 000000 1111111 1111111 an old submodule\0\
+             1 T. S... 100644 160000 160000 1111111 2222222 a file before\0\
+             1 .T S... 160000 160000 100644 1111111 1111111 a file now\0\
              ? new dir/[id].tsx\0"
         );
         let file = |path: &str, staged, unstaged| FileChange {
@@ -147,6 +165,16 @@ mod tests {
                     conflicted: true,
                     ..file("both sides.txt", Some('U'), Some('U'))
                 },
+                FileChange {
+                    submodule: true,
+                    ..file("a submodule", None, Some('M'))
+                },
+                FileChange {
+                    submodule: true,
+                    ..file("an old submodule", None, Some('D'))
+                },
+                file("a file before", Some('T'), None),
+                file("a file now", None, Some('T')),
                 file("new dir/[id].tsx", None, Some('?')),
             ]
         );

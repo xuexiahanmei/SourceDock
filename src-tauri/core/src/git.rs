@@ -19,11 +19,13 @@ use crate::status::{self, FileChange};
 
 mod branches;
 mod operation;
+mod stash;
 mod work_tree;
 
 pub use branches::{Branch, Comparison};
 use operation::operation;
 pub use operation::{Operation, OperationKind, Resume, Side};
+pub use stash::{Stash, UnstashResult};
 
 pub struct Git {
     exe: PathBuf,
@@ -34,19 +36,52 @@ pub struct Git {
 #[serde(rename_all = "camelCase")]
 pub struct OpResult {
     pub ok: bool,
+    /// Whether it now waits for the user, for example to resolve conflicts. Otherwise, one that is
+    /// not `ok` has failed or was not carried out.
+    pub stopped: bool,
     pub duration_ms: u64,
     /// What git printed, or why the operation was not carried out.
     pub output: String,
 }
 
 impl OpResult {
-    fn of(operation: impl FnOnce() -> Result<String, String>) -> Self {
+    fn of<E: Into<Failure>>(operation: impl FnOnce() -> Result<String, E>) -> Self {
         let started = Instant::now();
         let result = operation();
+        let (ok, stopped, output) = match result.map_err(E::into) {
+            Ok(output) => (true, false, output),
+            Err(Failure { stopped, message }) => (false, stopped, message),
+        };
         OpResult {
-            ok: result.is_ok(),
+            ok,
+            stopped,
             duration_ms: started.elapsed().as_millis() as u64,
-            output: result.unwrap_or_else(|error| error),
+            output,
+        }
+    }
+}
+
+/// Why an operation has not come to its end.
+struct Failure {
+    message: String,
+    /// See [`OpResult`].
+    stopped: bool,
+}
+
+impl Failure {
+    fn stopped(message: String) -> Self {
+        Failure {
+            message,
+            stopped: true,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure {
+            message,
+            stopped: false,
         }
     }
 }
@@ -80,6 +115,9 @@ pub struct RepoStatus {
     pub key_path: Option<String>,
     /// A merge or rebase that waits for the user.
     pub operation: Option<Operation>,
+    /// How many times uncommitted changes have been put aside. All worktrees of a repository have
+    /// the same list.
+    pub stashes: usize,
 }
 
 impl Git {
@@ -125,7 +163,7 @@ impl Git {
         // Without this, reading the status could block a git command the user is running.
         cmd.arg("--no-optional-locks");
         cmd.args(["status", "--porcelain=v2", "--branch", "--ahead-behind"]);
-        cmd.args(["--untracked-files=all", "-z"]);
+        cmd.args(["--show-stash", "--untracked-files=all", "-z"]);
         // Starting programs is slow on Windows, so do not wait for one before starting the other.
         let (status, config) = thread::scope(|scope| {
             let config = scope.spawn(|| self.local_config(repo));
@@ -170,6 +208,7 @@ impl Git {
             key_path: ssh_command.as_deref().and_then(ssh::key_in_command),
             ssh_command,
             operation: operation(repo),
+            stashes: status.stashes,
         })
     }
 
@@ -696,17 +735,20 @@ fn with_advice(message: String, advice: Option<&str>) -> String {
 
 /// Adds notes and advice to a failure. With a note, even what git calls a success is a failure.
 fn noted(result: Result<String, String>, mut notes: Vec<String>) -> Result<String, String> {
-    match result {
-        Ok(message) if notes.is_empty() => Ok(message),
-        Ok(message) | Err(message) => {
-            notes.push(explain(message));
-            Err(notes.join("\n\n"))
-        }
+    let message = match result {
+        Ok(message) if notes.is_empty() => return Ok(message),
+        // Trying again would do nothing.
+        Ok(message) => explain(message).replace("，再試一次。", "。"),
+        Err(message) => explain(message),
+    };
+    if !message.is_empty() {
+        notes.push(message);
     }
+    Err(notes.join("\n\n"))
 }
 
-const UNFINISHED: &str = "這個 repo 有還沒解決的衝突，或還沒完成的操作（例如 merge），所以沒有執行。\
-                          請先處理完，再試一次。";
+const UNFINISHED: &str = "這個 repo 有還沒解決的衝突，或還沒完成的操作（例如 merge 或 cherry-pick），\
+                          所以沒有執行。請先處理完，再試一次。";
 
 fn advice(message: &str) -> Option<&'static str> {
     let advice = if message.contains("Host key verification failed") {
@@ -736,16 +778,26 @@ fn advice(message: &str) -> Option<&'static str> {
         "git 一直把某些檔案當成已修改，所以沒辦法 rebase。\
          通常是檔案的換行格式和 .gitattributes 的設定不一致。\
          請先提交「變更」分頁裡你沒有改過、卻列出來的檔案，再試一次。"
-    } else if message.contains("untracked working tree files would be") {
+    } else if message.contains("untracked working tree files would be")
+        || message.contains("already exists, no checkout")
+        || message.contains("cannot create directory at") && message.contains("File exists")
+    {
         "下列檔案沒有受 git 管理，而 git 要在同一個位置寫入檔案，所以停了下來。\
          請先把它們移到別的地方，再試一次。"
     } else if message.contains("Your local changes to the following files would be overwritten") {
-        "下列檔案有還沒提交的修改，而 git 要改寫它們，所以停了下來。請先提交這些修改，再試一次。"
+        "下列檔案有還沒提交的修改，而 git 要改寫它們，所以停了下來。\
+         請先提交這些修改，或用「Stash」收起來，再試一次。"
+    } else if message.contains("could not write index") {
+        "可能有其他 git 程式正在使用這個 repo。請等它結束，再試一次。\
+         如果沒有，就是之前的 git 沒有正常結束：請刪除它留在 .git 資料夾裡的 index.lock，再試一次。"
     } else if message.contains("Filename too long") {
         "檔案的路徑太長，Windows 沒辦法建立。\
          請先在終端機執行 git config --global core.longpaths true，再試一次。"
-    } else if message.contains("unable to unlink") || message.contains("unable to create file") {
-        "git 沒辦法寫入或刪除檔案，可能是其他程式正在使用它。請關閉那個程式，再試一次。"
+    } else if message.contains("unable to unlink")
+        || message.contains("unable to create file")
+        || message.contains("for reading: Permission denied")
+    {
+        "git 沒辦法讀取、寫入或刪除檔案，可能是其他程式正在使用它。請關閉那個程式，再試一次。"
     } else {
         return None;
     };

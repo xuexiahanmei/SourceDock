@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 interface Props {
   title: string;
@@ -10,13 +11,17 @@ interface Props {
 
 export function Modal({ title, locked = false, onClose, children }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  // Not `useEffect`: the focus goes back to where it was only if the dialog closes before it is
+  // removed.
+  useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
     return () => dialog.close();
   }, []);
 
-  return (
+  // Not inside a tab: when another one is shown, nobody could see the dialog, but it would still
+  // keep the user from everything else.
+  return createPortal(
     <dialog
       ref={ref}
       aria-label={title}
@@ -31,6 +36,7 @@ export function Modal({ title, locked = false, onClose, children }: Props) {
         </button>
       </header>
       {children}
-    </dialog>
+    </dialog>,
+    document.body,
   );
 }

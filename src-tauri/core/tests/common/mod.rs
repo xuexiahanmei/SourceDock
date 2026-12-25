@@ -134,6 +134,16 @@ pub fn repository() -> (TempDir, PathBuf) {
     (dir, repo)
 }
 
+/// Lets git keep the names of the branches, and most of its other notes, in tables. Versions that do
+/// not know them leave the repository as it is.
+pub fn use_newer_format(repo: &Path) {
+    let mut migrate = Command::new("git");
+    migrate.arg("-C").arg(repo);
+    let migrate = migrate.args(["refs", "migrate", "--ref-format=reftable"]);
+    let is_known = migrate.output().unwrap().status.success();
+    assert_eq!(repo.join(".git/reftable").exists(), is_known);
+}
+
 /// Commits a link as it is where the system has none: as a file that contains where it leads to.
 pub fn commit_link(repo: &Path, name: &str, target: &str) {
     git(repo, &["config", "core.symlinks", "false"]);
@@ -211,6 +221,13 @@ pub fn with_all_conflicts(repo: &Path) -> Vec<String> {
     strings(&files)
 }
 
+/// Adds a commit to the repository in a folder of another one, which it creates if necessary.
+pub fn commit_inside(repo: &Path, name: &str) {
+    git(repo, &["init", "--quiet", name]);
+    let commit = ["commit", "--quiet", "--allow-empty", "-m", name];
+    git(&repo.join(name), &[&SETTINGS[..], &commit].concat());
+}
+
 /// Makes git ignore a file or folder without a file in the repository.
 pub fn ignore(repo: &Path, name: &str) {
     write(repo, ".git/info/exclude", &format!("/{name}\n"));
@@ -237,6 +254,19 @@ pub fn resume(repo: &Path, how: Resume) -> OpResult {
 /// Fails unless the operation was refused or has failed, with all of these words in its output.
 #[track_caller]
 pub fn assert_fails(result: &OpResult, words: &[&str]) {
+    assert!(!result.stopped, "waits for the user: {}", result.output);
+    assert_ends_early(result, words);
+}
+
+/// Fails unless the operation now waits for the user, with all of these words in its output.
+#[track_caller]
+pub fn assert_stops(result: &OpResult, words: &[&str]) {
+    assert!(result.ok || result.stopped, "failed: {}", result.output);
+    assert_ends_early(result, words);
+}
+
+#[track_caller]
+fn assert_ends_early(result: &OpResult, words: &[&str]) {
     let output = &result.output;
     assert!(!result.ok, "{output}");
     for word in words {
@@ -253,6 +283,8 @@ pub fn assert_works(result: &OpResult) {
 /// In them, `%~2` is the folder of the repository.
 #[cfg(windows)]
 pub fn scripted_git(dir: &Path, words: &str, lines: &str) -> Git {
+    // Now and then, Windows refuses to start a program, which gives the code 5. The next try works.
+    // Without the last line, the script would always return 0.
     let script = format!(
         "@echo off\r\n\
          set \"command=%*\"\r\n\
@@ -260,7 +292,9 @@ pub fn scripted_git(dir: &Path, words: &str, lines: &str) -> Git {
          if \"%command:{words}=%\"==\"%command%\" goto run\r\n\
          {lines}\r\n\
          :run\r\n\
-         git %*\r\n"
+         git %*\r\n\
+         if %errorlevel%==5 git %*\r\n\
+         exit /b %errorlevel%\r\n"
     );
     write(dir, "git and more.cmd", &script);
     Git::new(dir.join("git and more.cmd").to_str().unwrap())
@@ -287,6 +321,14 @@ pub fn merge_or_rebase(repo: &Path, name: &str) -> OpResult {
         "merge" => Git::new("").merge(repo, "main", FEATURE, false),
         _ => Git::new("").rebase(repo, "main", FEATURE),
     }
+}
+
+/// Makes a file as large as git for Windows cannot read it again. It takes up that much space, but
+/// nothing is written.
+#[cfg(windows)]
+pub fn make_too_large(repo: &Path, name: &str) {
+    let file = fs::File::create(repo.join(name)).unwrap();
+    file.set_len(1 << 32).unwrap();
 }
 
 /// Creates a junction. To git, it looks like a folder of the repository, but its files are somewhere

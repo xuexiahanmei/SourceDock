@@ -49,14 +49,15 @@ export interface RepoState {
   sync?: SyncState;
   /** An operation from the detail panel is running. */
   busy?: boolean;
-  /** What that operation reported. A merge or rebase that waits for the user has `stopped`. */
-  log?: { title: string; ok: boolean; stopped?: boolean; output: string };
+  /** What that operation reported. */
+  log?: { title: string } & OpResult;
   /** The commit message the user is writing. */
   draft?: string;
 }
 
-/** Runs an operation of the open repository and shows what it reports. */
-export type Run = (title: string, run: () => Promise<OpResult | void>) => void;
+/** Runs an operation of the open repository and shows what it reports. Resolves when the new status
+ * is there as well. */
+export type Run = (title: string, run: () => Promise<OpResult | void>) => Promise<unknown>;
 
 /** Whether something is changing the repository, or is about to. */
 const isBusy = ({ busy, sync }: RepoState = {}) =>
@@ -70,7 +71,12 @@ interface Batch {
   ms?: number;
 }
 
-const failure = (error: unknown): OpResult => ({ ok: false, durationMs: 0, output: String(error) });
+const failure = (error: unknown): OpResult => ({
+  ok: false,
+  stopped: false,
+  durationMs: 0,
+  output: String(error),
+});
 
 export default function App() {
   const [loaded, setLoaded] = useState<LoadedConfig | null>(null);
@@ -117,7 +123,6 @@ function Workspace(initial: LoadedConfig) {
       }
       // A slow, older answer must not replace a newer one.
       if (refreshIds.current[path] === id) patch(path, changes);
-      return changes.status;
     },
     [patch],
   );
@@ -245,7 +250,6 @@ function Workspace(initial: LoadedConfig) {
     if (isBusy(latest.current.repos[path])) {
       return { title, ...failure("這個 repo 正在執行其他操作，所以沒有變更。請稍後再試一次。") };
     }
-    const before = JSON.stringify(latest.current.repos[path]?.status?.operation);
     patch(path, { busy: true, log: undefined });
     let log: RepoState["log"];
     try {
@@ -254,9 +258,7 @@ function Workspace(initial: LoadedConfig) {
     } catch (e) {
       log = { title, ...failure(e) };
     }
-    const operation = (await refresh(path))?.operation;
-    const isWaiting = operation?.canContinue && JSON.stringify(operation) !== before;
-    if (log && !log.ok) log.stopped = isWaiting;
+    await refresh(path);
     patch(path, { busy: false, log });
     return log;
   }
@@ -264,7 +266,7 @@ function Workspace(initial: LoadedConfig) {
   function setKey(path: string, key: string | null) {
     return act(path, "設定鑰匙", async () => {
       const warning = await api.setKey(path, key);
-      if (warning) return { ok: true, durationMs: 0, output: warning };
+      if (warning) return { ok: true, stopped: false, durationMs: 0, output: warning };
     });
   }
 

@@ -40,6 +40,8 @@ export interface FileChange {
   staged: string | null;
   unstaged: string | null;
   conflicted: boolean;
+  /** Only known for the files of a status. */
+  submodule: boolean;
 }
 
 export interface RepoStatus {
@@ -50,6 +52,8 @@ export interface RepoStatus {
   behind: number;
   changed: number;
   conflicted: number;
+  /** How many times changes have been put aside and not been deleted since. */
+  stashes: number;
   /** Null unless the files were requested. */
   files: FileChange[] | null;
   remote: string | null;
@@ -109,6 +113,17 @@ export interface Comparison {
   applied: number;
 }
 
+/** Uncommitted changes that have been put aside. */
+export interface Stash {
+  id: string;
+  /** What the user has written about them. Empty when there is nothing. */
+  message: string;
+  /** The branch that they were made on, if git has noted one. */
+  branch: string | null;
+  /** In seconds since 1970. */
+  time: number;
+}
+
 export interface CommitRef {
   /** `head` is HEAD itself, when no branch is checked out. */
   kind: "head" | "branch" | "remote" | "tag";
@@ -148,6 +163,9 @@ export interface Graph {
 
 export interface OpResult {
   ok: boolean;
+  /** Whether it now waits for the user, for example to resolve conflicts. Otherwise, one that is
+   * not `ok` has failed or was not carried out. */
+  stopped: boolean;
   durationMs: number;
   output: string;
 }
@@ -155,6 +173,12 @@ export interface OpResult {
 export interface PullResult extends OpResult {
   /** Whether the current branch has moved. */
   updated: boolean;
+}
+
+export interface UnstashResult extends OpResult {
+  /** The files that would have conflicts. Nothing has been done then, because the user has to be
+   * asked first. */
+  conflicts: string[];
 }
 
 export const api = {
@@ -206,6 +230,18 @@ export const api = {
   /** Marks conflicts as resolved, with the files as they are or with the version of one side. */
   resolve: (repo: string, paths: string[], side: Side | null) =>
     invoke<void>("resolve", { repo, paths, side }),
+  /** The newest one comes first. */
+  stashes: (repo: string) => invoke<Stash[]>("list_stashes", { repo }),
+  /** The files that a stash changes, as changes that are not staged. */
+  stashFiles: (repo: string, stash: string) => invoke<FileChange[]>("stash_files", { repo, stash }),
+  /** Puts all uncommitted changes aside. New files stay, unless `withNew`. */
+  stash: (repo: string, message: string, withNew: boolean) =>
+    invoke<OpResult>("stash", { repo, message, withNew }),
+  /** Brings a stash back and, unless `keep`, deletes it. When there would be conflicts, does so
+   * only `withConflicts`, and always keeps it. */
+  unstash: (repo: string, stash: string, keep: boolean, withConflicts: boolean) =>
+    invoke<UnstashResult>("unstash", { repo, stash, keep, withConflicts }),
+  dropStash: (repo: string, stash: string) => invoke<OpResult>("drop_stash", { repo, stash }),
   /** Resolves to a warning when the key will not be used as expected. */
   setKey: (repo: string, key: string | null) =>
     invoke<string | null>("set_key", { repo, key }),

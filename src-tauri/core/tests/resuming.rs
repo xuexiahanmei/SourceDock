@@ -14,7 +14,7 @@ fn a_new_folder_stays_when_a_rebase_is_given_up_or_a_conflict_resolved() {
     let (_dir, repo) = conflicting();
     git(&repo, &["switch", "--quiet", "feature"]);
     let app = Git::new("");
-    assert_fails(&app.rebase(&repo, "feature", MAIN), &["「繼續」"]);
+    assert_stops(&app.rebase(&repo, "feature", MAIN), &["「繼續」"]);
     // First the folder is in the place of a file without a conflict, then of the one with it.
     for file in ["other.txt", "base.txt"] {
         fs::remove_file(repo.join(file)).unwrap();
@@ -70,6 +70,21 @@ fn giving_up_a_merge_never_overwrites_ignored_files() {
     let result = resume(&repo, Resume::Abort);
     assert_fails(&result, &["- local.cfg", "沒有執行"]);
     assert_eq!(content(&repo, "local.cfg"), "mine\n");
+}
+
+/// To git, it is a submodule once it is staged. To write the file again, git would delete it with all
+/// commits in it.
+#[test]
+fn giving_up_a_merge_does_not_delete_a_repository_in_the_place_of_a_file() {
+    let (_dir, repo) = conflicting();
+    assert!(!merge_or_rebase(&repo, "merge").ok);
+    fs::remove_file(repo.join("base.txt")).unwrap();
+    commit_inside(&repo, "base.txt");
+    git(&repo, &["add", "base.txt"]);
+    let inside = head(&repo.join("base.txt"));
+    let result = resume(&repo, Resume::Abort);
+    assert_fails(&result, &["- base.txt", "「放棄」", "沒有執行"]);
+    assert_eq!(head(&repo.join("base.txt")), inside);
 }
 
 #[test]
@@ -138,7 +153,10 @@ fn changes_that_no_longer_fit_at_the_end_are_in_the_stash() {
     git(&repo, &["add", "other.txt"]);
     // For git, this is a success.
     let result = resume(&repo, Resume::Continue);
-    assert_fails(&result, &["git 已經做完", "有衝突", "git stash drop"]);
+    assert_stops(
+        &result,
+        &["git 已經做完", "有衝突", "再到「Stash」分頁刪除"],
+    );
     assert_eq!(current(&repo), "feature");
     assert!(content(&repo, "other.txt").contains("<<<<<<<"));
     assert_eq!(git(&repo, &["show", "stash@{0}:other.txt"]), "mine");
@@ -151,7 +169,10 @@ fn changes_that_no_longer_fit_at_the_end_are_in_the_stash() {
     write(&repo, "other.txt", "later\n");
     app.resolve(&repo, &resolved, Some(Side::Ours)).unwrap();
     let result = resume(&repo, Resume::Continue);
-    assert_fails(&result, &["git 已經做完", "沒有放回", "git stash pop"]);
+    assert_stops(
+        &result,
+        &["git 已經做完", "沒有放回", "再到「Stash」分頁放回來"],
+    );
     assert_eq!(operation(&repo), None);
     assert_eq!(content(&repo, "other.txt"), "later\n");
     assert_eq!(git(&repo, &["show", "stash@{0}:other.txt"]), "mine");
@@ -162,20 +183,36 @@ fn changes_that_no_longer_fit_at_the_end_are_in_the_stash() {
 #[cfg(windows)]
 #[test]
 fn only_what_still_fits_comes_back_from_the_stash() {
-    let cases = ["fits", "staged", "merged", "replaced"];
+    let cases = [
+        "fits",
+        "staged",
+        "merged",
+        "merged, only staged",
+        "merged, dropped",
+        "replaced",
+    ];
     for_all(cases, |case| {
         let (dir, repo) = conflicting();
         commit_file(&repo, "crlf.txt", "one\r\n");
-        if case == "merged" {
+        if case.starts_with("merged") {
             git(&repo, &["switch", "--quiet", "feature"]);
             commit_file(&repo, "other.txt", "feature\n");
             git(&repo, &["switch", "--quiet", "main"]);
         }
+        if case == "merged, dropped" {
+            // With this, there is no conflict, but the change is left out.
+            git(&repo, &["config", "merge.ours.driver", "true"]);
+            write(&repo, ".git/info/attributes", "other.txt merge=ours\n");
+        }
         expect_lf(&repo);
         write(&repo, "crlf.txt", "mine\r\n");
         write(&repo, "other.txt", "mine\n");
-        if case == "staged" {
+        if case.ends_with("staged") {
             git(&repo, &["add", "other.txt"]);
+        }
+        if case == "merged, only staged" {
+            // Then only the version that is staged has a conflict.
+            git(&repo, &["restore", "--source=HEAD", "other.txt"]);
         }
         stops(&repo, &["merge", "--autostash", "feature"]);
         let file = strings(&["base.txt"]);
@@ -195,26 +232,35 @@ fn only_what_still_fits_comes_back_from_the_stash() {
         let result = app.resume(&repo, &operation(&repo).unwrap(), Resume::Continue);
         assert_eq!(operation(&repo), None);
         let in_stash = match case {
-            "fits" => {
+            "fits" | "staged" => {
                 assert_works(&result);
                 assert_eq!(content(&repo, "other.txt"), "mine\n");
                 assert_eq!(content(&repo, "crlf.txt").trim_end(), "mine");
+                let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+                assert_eq!(staged == "other.txt", case == "staged");
                 ""
             }
             _ => {
-                assert_fails(&result, &["git 已經做完", "沒有放回", "git stash pop"]);
+                assert_stops(
+                    &result,
+                    &["git 已經做完", "沒有放回", "再到「Stash」分頁放回來"],
+                );
                 "mine"
             }
         };
         match case {
-            "merged" => assert_eq!(content(&repo, "other.txt"), "feature\n"),
+            "fits" | "staged" => {}
             "replaced" => assert_eq!(content(&repo, "other.txt/new.txt"), "mine\r\n"),
-            _ => {}
+            _ => assert_eq!(content(&repo, "other.txt"), "feature\n"),
         }
         let stashes = git(&repo, &["stash", "list"]);
         assert_eq!(stashes.is_empty(), in_stash.is_empty(), "{case}: {stashes}");
         if !stashes.is_empty() {
-            assert_eq!(git(&repo, &["show", "stash@{0}:other.txt"]), in_stash);
+            let version = match case {
+                "merged, only staged" => "stash@{0}^2:other.txt",
+                _ => "stash@{0}:other.txt",
+            };
+            assert_eq!(git(&repo, &["show", version]), in_stash);
         }
     });
 }
@@ -249,7 +295,10 @@ fn nothing_comes_back_from_the_stash_through_a_junction() {
                  mklink /j \"%~2\\docs\" \"%~dp0outside\" > nul";
     let app = scripted_git(dir.path(), " merge --continue", lines);
     let result = app.resume(&repo, &operation(&repo).unwrap(), Resume::Continue);
-    assert_fails(&result, &["git 已經做完", "沒有放回", "git stash pop"]);
+    assert_stops(
+        &result,
+        &["git 已經做完", "沒有放回", "再到「Stash」分頁放回來"],
+    );
     assert_eq!(content(&outside, "a.txt"), "one\n");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     assert!(fs::read_link(repo.join("docs")).is_ok());
@@ -311,7 +360,7 @@ fn files_behind_a_junction_in_the_place_of_a_link_are_safe() {
     let app = Git::new("");
     let links = ["link", "other link"];
     for name in ["merge", "rebase"] {
-        assert_fails(&merge_or_rebase(&repo, name), &["「繼續」"]);
+        assert_stops(&merge_or_rebase(&repo, name), &["「繼續」"]);
         for link in links {
             fs::remove_file(repo.join(link)).unwrap();
             link_folder(&repo.join(link), &outside);
@@ -382,7 +431,7 @@ fn a_commit_that_could_not_be_applied_is_not_forgotten() {
 
     // When the user has already resolved conflicts, only the user gives up.
     let result = app.rebase(&repo, "feature", "refs/heads/conflict");
-    assert_fails(&result, &["「繼續」"]);
+    assert_stops(&result, &["「繼續」"]);
     let file = strings(&["base.txt"]);
     app.resolve(&repo, &file, Some(Side::Theirs)).unwrap();
     let result = resume(&repo, Resume::Continue);
@@ -414,12 +463,16 @@ fn a_commit_that_could_not_be_applied_is_not_forgotten() {
 #[test]
 fn a_rebase_makes_up_for_a_commit_that_could_not_be_made() {
     let cases = [
-        (Resume::Abort, "second"),
-        (Resume::Continue, "second"),
-        (Resume::Continue, "empty"),
+        (Resume::Abort, "second", false),
+        (Resume::Continue, "second", false),
+        (Resume::Continue, "second", true),
+        (Resume::Continue, "empty", false),
     ];
-    for_all(cases, |(how, commit)| {
+    for_all(cases, |(how, commit, is_newer)| {
         let (_dir, repo) = conflicting();
+        if is_newer {
+            use_newer_format(&repo);
+        }
         git(&repo, &["switch", "--quiet", "--create", "other", "main~"]);
         commit_file(&repo, "new.txt", "x");
         git(&repo, &["switch", "--quiet", "feature"]);
@@ -448,7 +501,7 @@ fn a_rebase_makes_up_for_a_commit_that_could_not_be_made() {
         let lines = format!("#!/bin/sh\n! grep -q {commit} \"$1\"\n");
         write(&repo, hook, &lines);
         let result = Git::new("").rebase(&repo, "feature", "refs/heads/other");
-        assert_fails(&result, &["hook failed", "如果是別的問題", "「繼續」"]);
+        assert_stops(&result, &["hook failed", "如果是別的問題", "「繼續」"]);
         let stopped = operation(&repo).unwrap();
         assert_eq!((stopped.can_continue, stopped.can_skip), (true, false));
         assert_fails(&resume(&repo, Resume::Continue), &["「繼續」", "「放棄」"]);
@@ -506,7 +559,7 @@ fn a_rebase_that_has_only_failed_at_its_end_can_go_on() {
     let lock = ".git/refs/heads/feature.lock";
     write(&repo, lock, "");
     let result = resume(&repo, Resume::Continue);
-    assert_fails(&result, &["feature.lock", "「繼續」"]);
+    assert_stops(&result, &["feature.lock", "「繼續」"]);
     let stopped = operation(&repo).unwrap();
     assert_eq!((stopped.can_continue, stopped.can_skip), (true, false));
     fs::remove_file(repo.join(lock)).unwrap();
@@ -557,6 +610,30 @@ fn a_step_that_has_been_put_back_can_go_on() {
         assert_eq!(content(&repo, "b.txt"), "x");
         git(&repo, &["reset", "--quiet", "--hard", &before]);
     }
+}
+
+#[test]
+fn a_step_that_is_tried_again_can_have_conflicts() {
+    let (_dir, repo) = repository();
+    git(&repo, &["switch", "--quiet", "--create", "feature"]);
+    commit_file(&repo, "a.txt", "x");
+    write(&repo, "b.txt", "x");
+    commit_file(&repo, "base.txt", "feature\n");
+    git(&repo, &["switch", "--quiet", "main"]);
+    commit_file(&repo, "base.txt", "main\n");
+    git(&repo, &["switch", "--quiet", "feature"]);
+    rebase_interactively(&repo, "1abreak");
+    write(&repo, "b.txt", "mine\n");
+    stops(&repo, &["rebase", "--continue"]);
+    let left = |progress: Option<(u32, u32)>| progress.map(|(step, all)| all - step);
+    let before = operation(&repo).unwrap().progress;
+
+    fs::remove_file(repo.join("b.txt")).unwrap();
+    assert_stops(&resume(&repo, Resume::Continue), &["「變更」分頁解決"]);
+    let after = operation(&repo).unwrap().progress;
+    assert_ne!(after, before);
+    assert_eq!(left(after), left(before));
+    assert!(content(&repo, "base.txt").contains("<<<<<<<"));
 }
 
 /// The user wants to look at the result before the rebase ends. Then nothing is left on git's list.
@@ -842,6 +919,8 @@ fn nothing_of_a_merge_is_left_when_it_is_given_up() {
 
     // When both sides have made the same change, a merge has nothing to do with the file.
     branch_with(&repo, "same", &[("same.txt", "x")]);
+    // Within the same second, git would otherwise create the same commit twice.
+    commit_file(&repo, "main.txt", "x");
     commit_file(&repo, "same.txt", "x");
     write(&repo, "same.txt", "mine\n");
     git(&repo, &["merge", "--quiet", "--no-commit", "same"]);
@@ -912,7 +991,7 @@ fn a_commit_without_a_message_can_be_skipped() {
     );
     commit_file(&repo, "last.txt", "x");
     let app = Git::new("");
-    assert_fails(&app.rebase(&repo, "bare", MAIN), &["CONFLICT"]);
+    assert_stops(&app.rebase(&repo, "bare", MAIN), &["CONFLICT"]);
     let stopped = operation(&repo).unwrap();
     assert!(stopped.can_skip && stopped.subject.is_some());
     let file = strings(&["base.txt"]);

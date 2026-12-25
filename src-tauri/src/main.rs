@@ -10,10 +10,12 @@ use std::sync::Mutex;
 use serde::Serialize;
 use sourcedock_core::config::Config;
 use sourcedock_core::git::{
-    Branch, Comparison, Git, OpResult, Operation, PullResult, RepoStatus, Resume, Side,
+    Branch, Comparison, Git, OpResult, Operation, PullResult, RepoStatus, Resume, Side, Stash,
+    UnstashResult,
 };
 use sourcedock_core::graph::Graph;
 use sourcedock_core::ssh;
+use sourcedock_core::status::FileChange;
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
 
@@ -257,6 +259,55 @@ async fn resolve(
 }
 
 #[tauri::command]
+async fn list_stashes(state: State<'_, AppState>, repo: PathBuf) -> Result<Vec<Stash>, String> {
+    let git = state.git();
+    blocking(move || git.stashes(&repo)).await?
+}
+
+#[tauri::command]
+async fn stash_files(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    stash: String,
+) -> Result<Vec<FileChange>, String> {
+    let git = state.git();
+    blocking(move || git.stash_files(&repo, &stash)).await?
+}
+
+#[tauri::command]
+async fn stash(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    message: String,
+    with_new: bool,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.stash(&repo, &message, with_new)).await
+}
+
+#[tauri::command]
+async fn unstash(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    stash: String,
+    keep: bool,
+    with_conflicts: bool,
+) -> Result<UnstashResult, String> {
+    let git = state.git();
+    blocking(move || git.unstash(&repo, &stash, keep, with_conflicts)).await
+}
+
+#[tauri::command]
+async fn drop_stash(
+    state: State<'_, AppState>,
+    repo: PathBuf,
+    stash: String,
+) -> Result<OpResult, String> {
+    let git = state.git();
+    blocking(move || git.drop_stash(&repo, &stash)).await
+}
+
+#[tauri::command]
 async fn set_key(
     state: State<'_, AppState>,
     repo: PathBuf,
@@ -324,6 +375,11 @@ fn main() {
             resume,
             edited_conflicts,
             resolve,
+            list_stashes,
+            stash_files,
+            stash,
+            unstash,
+            drop_stash,
             set_key,
             clone_repo,
         ])

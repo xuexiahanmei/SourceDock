@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::branches::LOCAL;
 use super::work_tree::{WorkTree, Write, refuse};
-use super::{Git, OpResult, advice, noted, with_advice};
+use super::{Failure, Git, OpResult, advice, explain, noted, with_advice};
 
 /// A merge or rebase that has stopped before its end, usually because of conflicts.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Operation {
     pub kind: OperationKind,
@@ -61,7 +61,7 @@ pub enum Side {
 
 /// The mode and id of each side's version of a file with a conflict, unless that side has none.
 #[derive(Default)]
-struct Versions {
+pub(super) struct Versions {
     ours: Option<String>,
     theirs: Option<String>,
 }
@@ -101,23 +101,36 @@ impl Git {
     /// Brings back uncommitted changes that git has not. Every error says how to go on.
     pub(super) fn change_history(
         &self,
+        name: &str,
         cmd: Command,
         tree: &WorkTree,
         writes: &[Write],
         backup: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         let repo = tree.repo;
-        let is_new = operation(repo).is_none();
+        let before = operation(repo);
         let mut result = self.run(cmd, None);
         let is_done = result.is_ok();
         let (Ok(message) | Err(message)) = &mut result;
-        if is_new && let Some(printed) = self.undo_failed_rebase(repo) {
+        if before.is_none()
+            && let Some(printed) = self.undo_failed_rebase(repo)
+        {
             message.push_str(&format!("\n{printed}"));
         }
 
         let mut notes = Vec::new();
         let stopped = operation(repo);
         let is_stopped = stopped.is_some();
+        // When git has refused to go on, it is where it was before. A step that it has tried again
+        // counts as another one for it, so look at how many are left.
+        let left = |(step, all): (u32, u32)| (0, all.saturating_sub(step));
+        let place = |operation: &Operation| Operation {
+            progress: operation.progress.map(left),
+            ..operation.clone()
+        };
+        let mut waits = is_stopped && stopped.as_ref().map(place) != before.as_ref().map(place);
+        // What to say about uncommitted changes that are only in the stash now.
+        let mut saved = None;
         if message.contains("Your changes are safe in the stash") {
             // What git says about that is either no longer true, or in the note.
             let is_about_it = |line: &&str| {
@@ -126,24 +139,32 @@ impl Git {
             };
             let rest: Vec<_> = message.lines().filter(|line| !is_about_it(line)).collect();
             *message = rest.join("\n");
-            notes.extend(self.empty_stash(repo, is_done));
+            saved = self.empty_stash(repo, is_done);
+            // Then only these changes are left to deal with.
+            waits |= is_done && saved.is_some();
         } else if !is_done && !is_stopped && !backup.is_empty() {
-            notes.extend(self.restore_backup(repo, backup));
+            saved = self.restore_backup(name, tree, backup);
         }
         let has_advice = is_done || advice(message).is_some();
         if stopped.is_some_and(|operation| !operation.can_continue) {
             let advice = "Rebase 中途失敗了，沒辦法接著做。\
                           請先排除下面的問題，再按「放棄」，回到開始之前的樣子。";
+            notes.extend(saved);
             notes.push(advice.to_owned());
-            return noted(result, notes);
+            return Ok(noted(result, notes)?);
         }
-        notes.extend(self.half_written(tree, writes, &result));
+        // These files stand in the way of the changes in the stash.
+        notes.extend(self.half_written(tree, writes, &result, saved.is_some()));
+        notes.extend(saved);
         if is_stopped && !has_advice {
             let advice = "如果有衝突，請在「變更」分頁解決；如果是別的問題，請先排除。\
                           然後按「繼續」，也可以按「放棄」，回到開始之前的樣子。";
             notes.push(advice.to_owned());
         }
-        noted(result, notes)
+        noted(result, notes).map_err(|message| Failure {
+            message,
+            stopped: waits,
+        })
     }
 
     /// Goes back when a rebase has failed, rather than stopped for the user, and returns what git
@@ -166,54 +187,67 @@ impl Git {
         Some(self.run(cmd, None).unwrap_or_else(|error| error))
     }
 
-    /// Brings back the changes that git has left in the newest stash, and deletes that. If they
-    /// have to stay there, returns a note for the user.
+    /// Brings back the changes that git has left in the newest stash, and deletes that. If it is
+    /// still there afterwards, returns a note for the user.
     fn empty_stash(&self, repo: &Path, is_done: bool) -> Option<String> {
-        let newest = || self.read(Some(repo), &["rev-parse", "stash@{0}"]);
-        let stash = newest();
-        let has_conflicts = self.conflicts(repo).is_ok_and(|files| !files.is_empty());
-        if !has_conflicts
-            && let Ok(stash) = &stash
-            && self.bring_back(repo, stash) == Ok(true)
-        {
-            // Not if the user has stashed something else in the meantime.
-            if newest().as_ref() == Ok(stash) {
-                let _ = self.read(Some(repo), &["stash", "drop", "--quiet", "stash@{0}"]);
-            }
-            return None;
-        }
+        let stash = self.read(Some(repo), &["rev-parse", "stash@{0}"]);
+        // When git has failed, the changes do not fit the files of the other branch, but these have
+        // to go again anyway.
+        let has_conflicts = is_done && self.conflicts(repo).is_ok_and(|files| !files.is_empty());
         let start = if is_done {
             "git 已經做完，但"
         } else {
             ""
         };
+        if !has_conflicts
+            && let Ok(stash) = &stash
+            && self.bring_back(repo, stash).is_ok()
+        {
+            let is_left = self.delete_stash(repo, stash).is_err();
+            return is_left.then(|| {
+                format!(
+                    "{start}原本還沒提交的修改放回檔案裡之後，stash 裡的那一份沒辦法刪除。\
+                     確認沒問題後，請到「Stash」分頁刪除「autostash」。"
+                )
+            });
+        }
         Some(match has_conflicts {
             true => format!(
                 "{start}原本還沒提交的修改和新的內容有衝突。它們完整保存在 stash 裡。\
-                 請解決衝突，確認沒問題後，再到終端機用 git stash drop 刪除那一份。"
+                 請解決衝突，確認沒問題後，再到「Stash」分頁刪除那一份。"
             ),
             false => format!(
                 "{start}原本還沒提交的修改沒有放回檔案裡。它們完整保存在 stash 裡，\
-                 請先排除問題，再到終端機用 git stash pop 放回來。"
+                 請先排除問題，再到「Stash」分頁放回來。"
             ),
         })
     }
 
+    /// Saves a copy of the uncommitted changes, because git may reset them. Returns the commit, or
+    /// an empty text when there are none.
+    pub(super) fn backup(&self, repo: &Path) -> Result<String, String> {
+        let copy = self.read(Some(repo), &["stash", "create"]);
+        copy.map_err(explain)
+    }
+
     /// Brings back changes that git has reset. If that is not possible, puts them in the stash and
     /// returns a note for the user.
-    fn restore_backup(&self, repo: &Path, backup: &str) -> Option<String> {
-        if self.bring_back(repo, backup) == Ok(true) {
+    fn restore_backup(&self, name: &str, tree: &WorkTree, backup: &str) -> Option<String> {
+        let repo = tree.repo;
+        if self.bring_back(repo, backup).is_ok() {
             return None;
         }
-        let message = "SourceDock: uncommitted changes from before a failed merge";
-        let store = ["stash", "store", "--message", message, backup];
-        let command = match self.read(Some(repo), &store) {
-            Ok(_) => "git stash pop".to_owned(),
-            Err(_) => format!("git stash apply {backup}"),
+        // As git writes it, so that the list shows the branch.
+        let branch = tree.status.branch.as_deref().unwrap_or("(no branch)");
+        let message = format!("On {branch}: {name} 失敗前還沒提交的修改");
+        let store = ["stash", "store", "--message", &message, backup];
+        let place = match self.read(Some(repo), &store) {
+            Ok(_) => "「Stash」分頁".to_owned(),
+            Err(_) => format!("終端機用 git stash apply {backup} "),
         };
         Some(format!(
             "原本還沒提交的修改沒有全部留在檔案裡，但 git 還存著完整的一份。\
-             請先排除問題，再到終端機用 {command} 放回來。"
+             請先排除問題，再到{place}放回來。"
         ))
     }
 
@@ -225,11 +259,14 @@ impl Git {
             if operation(repo).as_ref() != Some(shown) {
                 return Err(
                     "這個 repo 的狀態剛剛改變了，和畫面上的不同，所以沒有執行。請確認後再試一次。"
-                        .to_owned(),
+                        .to_owned()
+                        .into(),
                 );
             }
             if how == Resume::Skip && !shown.can_skip {
-                return Err("現在沒有可以跳過的 commit，所以沒有執行。".to_owned());
+                return Err("現在沒有可以跳過的 commit，所以沒有執行。"
+                    .to_owned()
+                    .into());
             }
             let (name, option) = match how {
                 Resume::Continue => ("繼續", "--continue"),
@@ -279,6 +316,7 @@ impl Git {
             }
             tree.refuse_to_overwrite(name, &writes)?;
             tree.refuse_locked(name, &writes)?;
+            tree.refuse_other_git(name)?;
 
             let mut settings = Vec::new();
             if how == Resume::Continue {
@@ -297,13 +335,14 @@ impl Git {
             let command = if is_rebase { "rebase" } else { "merge" };
             let mut cmd = self.history_command(repo, &settings, command);
             cmd.arg(option);
-            let result = self.change_history(cmd, &tree, &writes, "");
-            result.map_err(|error| {
-                let is_changed = error.contains("not uptodate. Cannot merge");
+            let result = self.change_history(name, cmd, &tree, &writes, "");
+            result.map_err(|Failure { message, stopped }| {
+                let is_changed = message.contains("not uptodate. Cannot merge");
                 let advice = "下列檔案在 merge 之後又改過，而且還沒暫存，所以沒有放棄 merge。\
                               如果不需要這些修改，請先暫存再放棄，它們會一起消失；\
                               如果需要，請先複製到別的地方。";
-                with_advice(error, is_changed.then_some(advice))
+                let message = with_advice(message, is_changed.then_some(advice));
+                Failure { message, stopped }
             })
         })
     }
@@ -311,13 +350,13 @@ impl Git {
     /// Makes the commit for which a rebase has already changed the files. Git has failed to do so,
     /// for example because nobody has confirmed the signature, and refuses to go on beside them.
     fn make_missing_commit(&self, tree: &WorkTree, settings: &[&str]) -> Result<(), String> {
-        let dir = git_dir(tree.repo);
-        let folder = dir.join("rebase-merge");
+        let folder = git_dir(tree.repo).join("rebase-merge");
         let is_staged = tree.status.files.iter().any(|file| file.staged.is_some());
         // Git notes which commit it is about. When it has stopped for the user, it makes the commit
         // itself, and there is a message for that.
-        let is_missing =
-            dir.join("CHERRY_PICK_HEAD").exists() && !folder.join("message").exists() && is_staged;
+        let is_missing = self.has_noted(tree.repo, "CHERRY_PICK_HEAD")
+            && !folder.join("message").exists()
+            && is_staged;
         if !is_missing {
             return Ok(());
         }
@@ -331,6 +370,15 @@ impl Git {
         let result = self.run(cmd, None);
         result.map_err(|error| with_advice(error, Some(advice)))?;
         Ok(())
+    }
+
+    /// Whether git has noted a commit that it is at work on, such as `CHERRY_PICK_HEAD`.
+    pub(super) fn has_noted(&self, repo: &Path, name: &str) -> bool {
+        let dir = git_dir(repo);
+        let read = ["rev-parse", "--verify", "--quiet", name];
+        // In a repository with the newer format, this is not a file of its own.
+        dir.join(name).exists()
+            || dir.join("reftable").exists() && self.read(Some(repo), &read).is_ok()
     }
 
     /// What a rebase can write in the steps that it has yet to do. `start` is where its branch was
@@ -472,7 +520,7 @@ impl Git {
     }
 
     /// The files with conflicts.
-    fn conflicts(&self, repo: &Path) -> Result<HashMap<String, Versions>, String> {
+    pub(super) fn conflicts(&self, repo: &Path) -> Result<HashMap<String, Versions>, String> {
         let mut conflicts: HashMap<_, Versions> = HashMap::new();
         // Each has the mode, the id, the stage, a tab and the path. There is one for each version.
         for entry in self.list(repo, &["ls-files", "--unmerged", "-z"])? {
@@ -596,7 +644,7 @@ fn rebase_folder(repo: &Path) -> Option<PathBuf> {
 }
 
 /// Where git keeps the state of this work tree.
-fn git_dir(repo: &Path) -> PathBuf {
+pub(super) fn git_dir(repo: &Path) -> PathBuf {
     let path = repo.join(".git");
     // In a linked worktree or a submodule, `.git` is a file that tells where the folder is.
     match fs::read_to_string(&path) {
